@@ -1,6 +1,6 @@
 # Debian-based nginx rather than Alpine: createrepo_c is only packaged in
 # Alpine edge/testing, while Debian ships createrepo-c as a regular package.
-FROM nginx:1.31-trixie@sha256:165ddde8751e75a1c907d24ef10d9f6deb08b57e0fe56caf67512486aff76d82
+FROM nginx:1.31-trixie@sha256:6a3df739b6312289e87d70947d900669c1b3087474ece5814b9c01bbf2e6dde3
 # createrepo-c lets promotion workflows publish RPMs inside this container
 # (`docker compose exec --user 0 rpm /scripts/add-package.sh ...`) instead of
 # needing the tooling and write access to the volume on the host.
