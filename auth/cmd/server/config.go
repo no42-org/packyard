@@ -7,7 +7,10 @@ package main
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -33,4 +36,27 @@ func envDuration(key string, def, max time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("%s=%q exceeds the maximum of %s", key, raw, max)
 	}
 	return d, nil
+}
+
+// validOIDCIssuer reports whether issuer is an absolute URL that is safe to
+// trust for operator login: https, or http on a loopback host.
+//
+// Over plain HTTP, someone on the network path can replace the discovery
+// document and the signing keys, and so forge a login for any allowlisted
+// operator. Loopback traffic never leaves the machine, so an identity provider
+// running locally can be used for testing.
+func validOIDCIssuer(issuer string) bool {
+	u, err := url.Parse(issuer)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	switch u.Scheme {
+	case "https":
+		return host != ""
+	case "http":
+		return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+	default:
+		return false
+	}
 }

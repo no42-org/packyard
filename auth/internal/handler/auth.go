@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 
 	"github.com/no42-org/packyard-auth/internal/logsafe"
 
@@ -55,6 +57,27 @@ func NewAuthHandler(sessions store.SessionStore, auditor audit.Auditor, logger *
 	}
 }
 
+// ─── Providers ──────────────────────────────────────────────────────────────
+
+// providerInfo is one entry of the ListProviders response.
+type providerInfo struct {
+	Name  string `json:"name"`
+	Label string `json:"label"`
+}
+
+// ListProviders handles GET /api/v1/auth/providers. It answers 200 with a JSON
+// array of the configured login providers, sorted by name. The array is empty
+// when none is configured. No session is required.
+func (h *AuthHandler) ListProviders(w http.ResponseWriter, _ *http.Request) {
+	list := make([]providerInfo, 0, len(h.Providers))
+	for _, name := range slices.Sorted(maps.Keys(h.Providers)) {
+		list = append(list, providerInfo{Name: name, Label: h.Providers[name].Label()})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(list)
+}
+
 // ─── Login ──────────────────────────────────────────────────────────────────
 
 // Login handles GET /api/v1/auth/login/{provider}. Generates state + PKCE,
@@ -87,6 +110,16 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Built before any state is stored so a failure leaves nothing behind.
+	authorizeURL, err := provider.AuthorizeURL(r.Context(), state, auth.PKCECodeChallenge(verifier))
+	if err != nil {
+		h.Logger.Error("build authorize URL failed",
+			logsafe.Attr("provider", providerName),
+			slog.String("error", err.Error()))
+		redirectLoginError(w, r, "LOGIN_INIT_FAILED")
+		return
+	}
+
 	h.State.Put(handle, auth.StateEntry{
 		State:        state,
 		CodeVerifier: verifier,
@@ -103,7 +136,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	http.Redirect(w, r, provider.AuthorizeURL(state, auth.PKCECodeChallenge(verifier)), http.StatusFound)
+	http.Redirect(w, r, authorizeURL, http.StatusFound)
 }
 
 // ─── Callback ───────────────────────────────────────────────────────────────

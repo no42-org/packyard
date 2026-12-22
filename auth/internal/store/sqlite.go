@@ -28,6 +28,25 @@ import (
 // as operators issue replacement keys under proper customer accounts.
 const legacyAccountID = "legacy"
 
+// operatorsDefinition is the body of the operators table. Fresh installs and
+// migrateOperatorsOIDC both create the table from it.
+const operatorsDefinition = `(
+	id                  TEXT PRIMARY KEY,
+	email               TEXT NOT NULL UNIQUE
+	                    CHECK (email <> '' AND email = lower(email) AND email LIKE '%_@_%'),
+	role                TEXT NOT NULL DEFAULT 'admin'
+	                    CHECK (role IN ('admin', 'readonly')),
+	status              TEXT NOT NULL DEFAULT 'active'
+	                    CHECK (status IN ('active', 'disabled')),
+	allowlisted_at      DATETIME NOT NULL,
+	allowlisted_by      TEXT,
+	last_login_at       DATETIME,
+	github_username     TEXT,
+	microsoft_upn       TEXT,
+	oidc_username       TEXT,
+	first_seen_provider TEXT CHECK (first_seen_provider IN ('github', 'microsoft', 'oidc'))
+)`
+
 const schema = `
 CREATE TABLE IF NOT EXISTS accounts (
 	id                     TEXT PRIMARY KEY,
@@ -41,21 +60,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email);
 
-CREATE TABLE IF NOT EXISTS operators (
-	id                  TEXT PRIMARY KEY,
-	email               TEXT NOT NULL UNIQUE
-	                    CHECK (email <> '' AND email = lower(email) AND email LIKE '%_@_%'),
-	role                TEXT NOT NULL DEFAULT 'admin'
-	                    CHECK (role IN ('admin', 'readonly')),
-	status              TEXT NOT NULL DEFAULT 'active'
-	                    CHECK (status IN ('active', 'disabled')),
-	allowlisted_at      DATETIME NOT NULL,
-	allowlisted_by      TEXT,
-	last_login_at       DATETIME,
-	github_username     TEXT,
-	microsoft_upn       TEXT,
-	first_seen_provider TEXT CHECK (first_seen_provider IN ('github', 'microsoft'))
-);
+CREATE TABLE IF NOT EXISTS operators ` + operatorsDefinition + `;
 
 CREATE TABLE IF NOT EXISTS sessions (
 	id            TEXT PRIMARY KEY,
@@ -154,6 +159,11 @@ func NewSQLiteStore(path string) (*SQLiteStore, error) {
 	}
 
 	if err := migrateSubscriptionKeyAccountID(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+
+	if err := migrateOperatorsOIDC(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -261,19 +271,91 @@ func subscriptionKeyAccountIDColumn(db *sql.DB) (exists, notNull bool, err error
 }
 
 // rebuildSubscriptionKeyNotNull rebuilds subscription_key with NOT NULL on
-// account_id. PRAGMA foreign_keys must be toggled off around the rebuild
-// because cross-table FK references would otherwise reject the rename step.
-// The PRAGMA cannot be set inside a transaction.
-//
-// The entire sequence (pragma, transaction, pragma restore) runs on a single
-// pinned *sql.Conn because PRAGMA foreign_keys is per-connection; with the
-// default *sql.DB pool a subsequent statement could land on a different
-// connection where FK enforcement is still ON.
+// account_id.
 //
 // Recovery: a leftover subscription_key_old from a prior crashed run (e.g.
 // fs-level interruption between rename and drop) is dropped up front so the
 // rebuild can re-run idempotently.
-func rebuildSubscriptionKeyNotNull(db *sql.DB) (err error) {
+func rebuildSubscriptionKeyNotNull(db *sql.DB) error {
+	stmts := []string{
+		`DROP TABLE IF EXISTS subscription_key_old`,
+		`ALTER TABLE subscription_key RENAME TO subscription_key_old`,
+		`CREATE TABLE subscription_key (
+			id          TEXT PRIMARY KEY,
+			component   TEXT NOT NULL,
+			label       TEXT NOT NULL,
+			active      INTEGER NOT NULL DEFAULT 1,
+			created_at  DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+			expires_at  DATETIME,
+			usage_count INTEGER NOT NULL DEFAULT 0,
+			account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT
+		)`,
+		`INSERT INTO subscription_key (id, component, label, active, created_at, expires_at, usage_count, account_id)
+		 SELECT id, component, label, active, created_at, expires_at, usage_count, account_id
+		 FROM subscription_key_old`,
+		`DROP TABLE subscription_key_old`,
+		`CREATE INDEX IF NOT EXISTS idx_subscription_key_component ON subscription_key(component)`,
+		`CREATE INDEX IF NOT EXISTS idx_subscription_key_account_id ON subscription_key(account_id)`,
+	}
+	if err := rebuildTable(db, stmts); err != nil {
+		return fmt.Errorf("rebuild subscription_key: %w", err)
+	}
+	return nil
+}
+
+// migrateOperatorsOIDC lets an existing operators table record the oidc login
+// provider: it adds oidc_username and widens the first_seen_provider CHECK.
+// Operators and their sessions are kept, and sessions without an operator are
+// deleted. A no-op once oidc_username exists.
+func migrateOperatorsOIDC(db *sql.DB) error {
+	var migrated bool
+	if err := db.QueryRow(
+		`SELECT COUNT(*) > 0 FROM pragma_table_info('operators') WHERE name = 'oidc_username'`,
+	).Scan(&migrated); err != nil {
+		return fmt.Errorf("inspect operators: %w", err)
+	}
+	if migrated {
+		return nil
+	}
+
+	// SQLite cannot alter a CHECK, so the table is replaced. Build the new one
+	// under a temporary name and rename it into place. Renaming operators away
+	// first would rewrite the foreign key in sessions to follow it.
+	stmts := []string{
+		// A session without an operator can never authenticate, so deleting it
+		// loses nothing. Left in place, it is the likeliest row to fail the
+		// foreign key check in rebuildTable, which would stop every start.
+		`DELETE FROM sessions WHERE operator_id NOT IN (SELECT id FROM operators)`,
+		`DROP TABLE IF EXISTS operators_new`,
+		`CREATE TABLE operators_new ` + operatorsDefinition,
+		`INSERT INTO operators_new (id, email, role, status, allowlisted_at, allowlisted_by,
+		   last_login_at, github_username, microsoft_upn, first_seen_provider)
+		 SELECT id, email, role, status, allowlisted_at, allowlisted_by,
+		   last_login_at, github_username, microsoft_upn, first_seen_provider
+		 FROM operators`,
+		`DROP TABLE operators`,
+		`ALTER TABLE operators_new RENAME TO operators`,
+	}
+	if err := rebuildTable(db, stmts); err != nil {
+		return fmt.Errorf("rebuild operators: %w", err)
+	}
+	return nil
+}
+
+// rebuildTable runs stmts in one transaction with foreign-key enforcement
+// off and commits only if no foreign key in the database is violated. A
+// violation leaves the database exactly as it was, so every later call fails
+// too until the offending row is fixed. Enforcement is back on when it returns.
+// Use it for schema changes SQLite cannot do with ALTER TABLE.
+func rebuildTable(db *sql.DB, stmts []string) (err error) {
+	// PRAGMA foreign_keys must be toggled off around a rebuild because
+	// cross-table FK references would otherwise interfere with replacing the
+	// table. The PRAGMA cannot be set inside a transaction.
+	//
+	// The entire sequence (pragma, transaction, pragma restore) runs on a single
+	// pinned *sql.Conn because PRAGMA foreign_keys is per-connection; with the
+	// default *sql.DB pool a subsequent statement could land on a different
+	// connection where FK enforcement is still ON.
 	ctx := context.Background()
 
 	conn, err := db.Conn(ctx)
@@ -301,48 +383,45 @@ func rebuildSubscriptionKeyNotNull(db *sql.DB) (err error) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	stmts := []string{
-		`DROP TABLE IF EXISTS subscription_key_old`,
-		`ALTER TABLE subscription_key RENAME TO subscription_key_old`,
-		`CREATE TABLE subscription_key (
-			id          TEXT PRIMARY KEY,
-			component   TEXT NOT NULL,
-			label       TEXT NOT NULL,
-			active      INTEGER NOT NULL DEFAULT 1,
-			created_at  DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-			expires_at  DATETIME,
-			usage_count INTEGER NOT NULL DEFAULT 0,
-			account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT
-		)`,
-		`INSERT INTO subscription_key (id, component, label, active, created_at, expires_at, usage_count, account_id)
-		 SELECT id, component, label, active, created_at, expires_at, usage_count, account_id
-		 FROM subscription_key_old`,
-		`DROP TABLE subscription_key_old`,
-		`CREATE INDEX IF NOT EXISTS idx_subscription_key_component ON subscription_key(component)`,
-		`CREATE INDEX IF NOT EXISTS idx_subscription_key_account_id ON subscription_key(account_id)`,
-	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
-			return fmt.Errorf("rebuild subscription_key: %w", err)
+			return fmt.Errorf("exec: %w", err)
 		}
+	}
+
+	// The check must precede the commit. Callers skip a migration whose schema
+	// change is already in place, so a violation found afterwards would fail one
+	// start and be accepted by the next.
+	if err := checkForeignKeys(ctx, tx); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit rebuild: %w", err)
 	}
+	return nil
+}
 
-	// Defense in depth: with foreign_keys = OFF an INSERT-SELECT bug that
-	// produced a row referencing a non-existent account would commit silently
-	// and only surface on the next mutation. PRAGMA foreign_key_check returns
-	// one row per violation; any rows here mean the rebuild produced a corrupt
-	// table and we must refuse to re-enable enforcement against it.
-	rows, err := conn.QueryContext(ctx, `PRAGMA foreign_key_check`)
+// checkForeignKeys returns an error naming the table and rowid of the first row
+// in the database, as tx sees it, that violates a foreign key.
+func checkForeignKeys(ctx context.Context, tx *sql.Tx) error {
+	// The pragma returns one row per violation, even with enforcement off.
+	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
 	if err != nil {
 		return fmt.Errorf("foreign_key_check: %w", err)
 	}
 	defer rows.Close()
+
 	if rows.Next() {
-		return fmt.Errorf("rebuild subscription_key: foreign_key_check reported violations after rebuild — refusing to re-enable FK enforcement")
+		var (
+			table, parent string
+			rowid         sql.NullInt64 // NULL for WITHOUT ROWID tables
+			fkid          int
+		)
+		if err := rows.Scan(&table, &rowid, &parent, &fkid); err != nil {
+			return fmt.Errorf("scan foreign_key_check: %w", err)
+		}
+		return fmt.Errorf("foreign key violation: table %q rowid %d references a missing %q row", table, rowid.Int64, parent)
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("foreign_key_check rows: %w", err)
