@@ -261,19 +261,50 @@ func subscriptionKeyAccountIDColumn(db *sql.DB) (exists, notNull bool, err error
 }
 
 // rebuildSubscriptionKeyNotNull rebuilds subscription_key with NOT NULL on
-// account_id. PRAGMA foreign_keys must be toggled off around the rebuild
-// because cross-table FK references would otherwise reject the rename step.
-// The PRAGMA cannot be set inside a transaction.
-//
-// The entire sequence (pragma, transaction, pragma restore) runs on a single
-// pinned *sql.Conn because PRAGMA foreign_keys is per-connection; with the
-// default *sql.DB pool a subsequent statement could land on a different
-// connection where FK enforcement is still ON.
+// account_id.
 //
 // Recovery: a leftover subscription_key_old from a prior crashed run (e.g.
 // fs-level interruption between rename and drop) is dropped up front so the
 // rebuild can re-run idempotently.
-func rebuildSubscriptionKeyNotNull(db *sql.DB) (err error) {
+func rebuildSubscriptionKeyNotNull(db *sql.DB) error {
+	stmts := []string{
+		`DROP TABLE IF EXISTS subscription_key_old`,
+		`ALTER TABLE subscription_key RENAME TO subscription_key_old`,
+		`CREATE TABLE subscription_key (
+			id          TEXT PRIMARY KEY,
+			component   TEXT NOT NULL,
+			label       TEXT NOT NULL,
+			active      INTEGER NOT NULL DEFAULT 1,
+			created_at  DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+			expires_at  DATETIME,
+			usage_count INTEGER NOT NULL DEFAULT 0,
+			account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT
+		)`,
+		`INSERT INTO subscription_key (id, component, label, active, created_at, expires_at, usage_count, account_id)
+		 SELECT id, component, label, active, created_at, expires_at, usage_count, account_id
+		 FROM subscription_key_old`,
+		`DROP TABLE subscription_key_old`,
+		`CREATE INDEX IF NOT EXISTS idx_subscription_key_component ON subscription_key(component)`,
+		`CREATE INDEX IF NOT EXISTS idx_subscription_key_account_id ON subscription_key(account_id)`,
+	}
+	if err := rebuildTable(db, stmts); err != nil {
+		return fmt.Errorf("rebuild subscription_key: %w", err)
+	}
+	return nil
+}
+
+// rebuildTable runs stmts in one transaction with foreign-key enforcement
+// off, then verifies no foreign key is violated before turning it back on.
+// Use it for schema changes SQLite cannot do with ALTER TABLE.
+func rebuildTable(db *sql.DB, stmts []string) (err error) {
+	// PRAGMA foreign_keys must be toggled off around a rebuild because
+	// cross-table FK references would otherwise interfere with replacing the
+	// table. The PRAGMA cannot be set inside a transaction.
+	//
+	// The entire sequence (pragma, transaction, pragma restore) runs on a single
+	// pinned *sql.Conn because PRAGMA foreign_keys is per-connection; with the
+	// default *sql.DB pool a subsequent statement could land on a different
+	// connection where FK enforcement is still ON.
 	ctx := context.Background()
 
 	conn, err := db.Conn(ctx)
@@ -301,29 +332,9 @@ func rebuildSubscriptionKeyNotNull(db *sql.DB) (err error) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	stmts := []string{
-		`DROP TABLE IF EXISTS subscription_key_old`,
-		`ALTER TABLE subscription_key RENAME TO subscription_key_old`,
-		`CREATE TABLE subscription_key (
-			id          TEXT PRIMARY KEY,
-			component   TEXT NOT NULL,
-			label       TEXT NOT NULL,
-			active      INTEGER NOT NULL DEFAULT 1,
-			created_at  DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-			expires_at  DATETIME,
-			usage_count INTEGER NOT NULL DEFAULT 0,
-			account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT
-		)`,
-		`INSERT INTO subscription_key (id, component, label, active, created_at, expires_at, usage_count, account_id)
-		 SELECT id, component, label, active, created_at, expires_at, usage_count, account_id
-		 FROM subscription_key_old`,
-		`DROP TABLE subscription_key_old`,
-		`CREATE INDEX IF NOT EXISTS idx_subscription_key_component ON subscription_key(component)`,
-		`CREATE INDEX IF NOT EXISTS idx_subscription_key_account_id ON subscription_key(account_id)`,
-	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
-			return fmt.Errorf("rebuild subscription_key: %w", err)
+			return fmt.Errorf("exec: %w", err)
 		}
 	}
 
@@ -332,17 +343,17 @@ func rebuildSubscriptionKeyNotNull(db *sql.DB) (err error) {
 	}
 
 	// Defense in depth: with foreign_keys = OFF an INSERT-SELECT bug that
-	// produced a row referencing a non-existent account would commit silently
+	// produced a row referencing a non-existent parent would commit silently
 	// and only surface on the next mutation. PRAGMA foreign_key_check returns
 	// one row per violation; any rows here mean the rebuild produced a corrupt
-	// table and we must refuse to re-enable enforcement against it.
+	// table and the caller must not carry on with it.
 	rows, err := conn.QueryContext(ctx, `PRAGMA foreign_key_check`)
 	if err != nil {
 		return fmt.Errorf("foreign_key_check: %w", err)
 	}
 	defer rows.Close()
 	if rows.Next() {
-		return fmt.Errorf("rebuild subscription_key: foreign_key_check reported violations after rebuild — refusing to re-enable FK enforcement")
+		return errors.New("foreign_key_check reported violations after rebuild")
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("foreign_key_check rows: %w", err)
