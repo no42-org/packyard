@@ -14,6 +14,10 @@
 //
 // The issuer decides who may log in to this client. There is no separate
 // organisation check: a verified token is the membership signal.
+//
+// The provider sends no nonce. It relies on the issuer enforcing PKCE to bind
+// the code to the browser that started the login. An issuer that ignores
+// code_challenge is not supported.
 package oidc
 
 import (
@@ -22,11 +26,12 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	gooidc "github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/no42-org/packyard-auth/internal/auth"
 )
@@ -46,8 +51,8 @@ type Config struct {
 type Provider struct {
 	cfg Config
 
-	mu     sync.Mutex
-	client *issuerClient // nil until discovery has succeeded
+	discovery singleflight.Group           // shares one attempt between concurrent logins
+	client    atomic.Pointer[issuerClient] // nil until discovery has succeeded
 }
 
 // issuerClient holds what discovery yields: where to send the browser and the
@@ -72,8 +77,8 @@ func New(cfg Config) *Provider {
 func (p *Provider) Name() string  { return auth.ProviderOIDC }
 func (p *Provider) Label() string { return p.cfg.Name }
 
-func (p *Provider) AuthorizeURL(_ context.Context, state, codeChallenge string) (string, error) {
-	client, err := p.discover()
+func (p *Provider) AuthorizeURL(ctx context.Context, state, codeChallenge string) (string, error) {
+	client, err := p.discover(ctx)
 	if err != nil {
 		return "", fmt.Errorf("oidc: %w", err)
 	}
@@ -85,7 +90,7 @@ func (p *Provider) AuthorizeURL(_ context.Context, state, codeChallenge string) 
 }
 
 func (p *Provider) Exchange(ctx context.Context, code, codeVerifier string) (*auth.OAuthIdentity, error) {
-	client, err := p.discover()
+	client, err := p.discover(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("oidc: %w", err)
 	}
@@ -138,7 +143,7 @@ func (p *Provider) redeemCode(ctx context.Context, client *issuerClient, code, c
 	if !ok {
 		return nil, errors.New("token response has no id_token")
 	}
-	// No nonce to check: PKCE already binds the code to this browser.
+	// No nonce to check, see the package comment.
 	idToken, err := client.verifier.Verify(ctx, rawIDToken)
 	if err != nil {
 		return nil, err
@@ -151,32 +156,73 @@ func (p *Provider) redeemCode(ctx context.Context, client *issuerClient, code, c
 }
 
 // discover returns the client for the configured issuer. The first successful
-// call fetches the issuer's discovery document and later calls reuse it. A
-// failure is not remembered, so the next login tries again.
-func (p *Provider) discover() (*issuerClient, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.client != nil {
-		return p.client, nil
+// attempt is kept for the life of the provider. A failure is not remembered,
+// so the next login tries again. Concurrent callers share one attempt, and
+// each stops waiting when its own ctx ends.
+func (p *Provider) discover(ctx context.Context) (*issuerClient, error) {
+	if client := p.client.Load(); client != nil {
+		return client, nil
 	}
+	attempt := p.discovery.DoChan("", func() (any, error) {
+		// Another attempt may have succeeded since the check above.
+		if client := p.client.Load(); client != nil {
+			return client, nil
+		}
+		client, err := p.fetchIssuerClient()
+		if err != nil {
+			return nil, err
+		}
+		p.client.Store(client)
+		return client, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: discovery: %v", auth.ErrTokenExchange, ctx.Err())
+	case result := <-attempt:
+		if result.Err != nil {
+			return nil, fmt.Errorf("%w: discovery: %v", auth.ErrTokenExchange, result.Err)
+		}
+		return result.Val.(*issuerClient), nil
+	}
+}
 
-	// The result outlives the login that triggers it, so it must not depend on
-	// that request's context. The HTTP client's timeout bounds the call. The
-	// library reuses the same HTTP client for later key refreshes.
+// fetchIssuerClient builds a client from the issuer's discovery document. It
+// takes no context because its result serves every waiting login, so no single
+// request may cancel it. The HTTP client's timeout bounds the call. The
+// library reuses the same HTTP client for later key refreshes.
+func (p *Provider) fetchIssuerClient() (*issuerClient, error) {
 	ctx := gooidc.ClientContext(context.Background(), p.cfg.HTTPClient)
 	provider, err := gooidc.NewProvider(ctx, p.cfg.Issuer)
 	if err != nil {
-		return nil, fmt.Errorf("%w: discovery: %v", auth.ErrTokenExchange, err)
+		return nil, err
 	}
-	p.client = &issuerClient{
+
+	// The library accepts a document without these fields. Keeping such a
+	// result would break every login until a restart.
+	var doc struct {
+		JWKSURL string `json:"jwks_uri"`
+	}
+	if err := provider.Claims(&doc); err != nil {
+		return nil, err
+	}
+	endpoint := provider.Endpoint()
+	switch {
+	case endpoint.AuthURL == "":
+		return nil, errors.New("document has no authorization_endpoint")
+	case endpoint.TokenURL == "":
+		return nil, errors.New("document has no token_endpoint")
+	case doc.JWKSURL == "":
+		return nil, errors.New("document has no jwks_uri")
+	}
+
+	return &issuerClient{
 		oauth: oauth2.Config{
 			ClientID:     p.cfg.ClientID,
 			ClientSecret: p.cfg.ClientSecret,
-			Endpoint:     provider.Endpoint(),
+			Endpoint:     endpoint,
 			RedirectURL:  p.cfg.RedirectURI,
 			Scopes:       []string{gooidc.ScopeOpenID, gooidc.ScopeEmail, gooidc.ScopeProfile},
 		},
 		verifier: provider.Verifier(&gooidc.Config{ClientID: p.cfg.ClientID}),
-	}
-	return p.client, nil
+	}, nil
 }

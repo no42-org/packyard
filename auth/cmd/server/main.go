@@ -315,11 +315,17 @@ func buildMicrosoftProvider(logger *slog.Logger) auth.OAuthProvider {
 
 // buildOIDCProvider mirrors buildGitHubProvider for a generic OpenID Connect
 // issuer. PACKYARD_OIDC_NAME only labels the login button, so it is optional
-// and does not count as configuring the provider.
+// and does not count as configuring the provider. An issuer that
+// validOIDCIssuer rejects ends the process, like a partial configuration.
 func buildOIDCProvider(logger *slog.Logger) auth.OAuthProvider {
 	env := providerEnv(logger, auth.ProviderOIDC, "ISSUER", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI")
 	if env == nil {
 		return nil
+	}
+	if !validOIDCIssuer(env["ISSUER"]) {
+		logger.Error("PACKYARD_OIDC_ISSUER must be an absolute https URL; http is accepted only for a loopback host",
+			slog.String("got", env["ISSUER"]))
+		os.Exit(1)
 	}
 	logger.Info("oauth provider registered", slog.String("provider", auth.ProviderOIDC))
 	return oidc.New(oidc.Config{

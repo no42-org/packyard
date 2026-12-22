@@ -32,8 +32,7 @@ const (
 )
 
 // testIssuer is an OpenID Connect issuer on a loopback HTTP server. Set
-// signingKey, claims, omitIDToken and discoveryFailures before the provider
-// makes its first request.
+// the configuration fields before the provider makes its first request.
 type testIssuer struct {
 	t   *testing.T
 	url string
@@ -42,7 +41,9 @@ type testIssuer struct {
 	signingKey        *rsa.PrivateKey // signs ID tokens; defaults to key
 	claims            map[string]any  // claims of the ID token the token endpoint returns
 	omitIDToken       bool
-	discoveryFailures int64 // number of initial discovery requests to answer with 503
+	discoveryFailures int64         // number of initial discovery requests to answer with 503
+	discoveryOmit     string        // field to leave out of the discovery document
+	discoveryGate     chan struct{} // when set, discovery does not answer until it is closed
 
 	discoveryRequests atomic.Int64
 	codeVerifier      atomic.Value // string, as last received by the token endpoint
@@ -54,18 +55,28 @@ func newTestIssuer(t *testing.T) *testIssuer {
 	iss := &testIssuer{t: t, key: key, signingKey: key}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		if iss.discoveryRequests.Add(1) <= iss.discoveryFailures {
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		n := iss.discoveryRequests.Add(1)
+		if iss.discoveryGate != nil {
+			select {
+			case <-iss.discoveryGate:
+			case <-r.Context().Done(): // the client gave up
+				return
+			}
+		}
+		if n <= iss.discoveryFailures {
 			http.Error(w, "starting up", http.StatusServiceUnavailable)
 			return
 		}
-		iss.writeJSON(w, map[string]any{
+		doc := map[string]any{
 			"issuer":                                iss.url,
 			"authorization_endpoint":                iss.url + "/authorize",
 			"token_endpoint":                        iss.url + "/token",
 			"jwks_uri":                              iss.url + "/jwks",
 			"id_token_signing_alg_values_supported": []string{"RS256"},
-		})
+		}
+		delete(doc, iss.discoveryOmit)
+		iss.writeJSON(w, doc)
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
 		iss.writeJSON(w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
@@ -371,20 +382,103 @@ func TestAuthorizeURL_ConcurrentFirstLoginsDiscoverOnce(t *testing.T) {
 	}
 }
 
-func TestAuthorizeURL_DiscoveryIgnoresRequestCancellation(t *testing.T) {
+func TestAuthorizeURL_StalledIssuerFailsAllWaitersTogether(t *testing.T) {
+	const timeout = 500 * time.Millisecond
 	iss := newTestIssuer(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	iss.discoveryGate = make(chan struct{}) // never closed
+	cfg := iss.config()
+	cfg.HTTPClient = &http.Client{Timeout: timeout}
+	p := New(cfg)
 
-	if _, err := New(iss.config()).AuthorizeURL(ctx, "s", "c"); err != nil {
-		t.Errorf("AuthorizeURL with a cancelled request context: %v", err)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			if _, err := p.AuthorizeURL(context.Background(), "s", "c"); !errors.Is(err, auth.ErrTokenExchange) {
+				t.Errorf("err = %v, want ErrTokenExchange", err)
+			}
+		})
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed >= 2*timeout {
+		t.Errorf("10 callers took %v, want about one client timeout (%v)", elapsed, timeout)
+	}
+	if n := iss.discoveryRequests.Load(); n != 1 {
+		t.Errorf("discovery requests = %d, want 1 shared attempt", n)
+	}
+}
+
+func TestDiscovery_CancelledCallerLeavesSharedAttemptRunning(t *testing.T) {
+	calls := map[string]func(*Provider, context.Context) error{
+		"AuthorizeURL": func(p *Provider, ctx context.Context) error {
+			_, err := p.AuthorizeURL(ctx, "s", "c")
+			return err
+		},
+		"Exchange": func(p *Provider, ctx context.Context) error {
+			_, err := p.Exchange(ctx, "code", "verifier")
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			iss := newTestIssuer(t)
+			iss.discoveryGate = make(chan struct{})
+			p := New(iss.config())
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- call(p, ctx) }()
+			for deadline := time.Now().Add(5 * time.Second); iss.discoveryRequests.Load() == 0; {
+				if time.Now().After(deadline) {
+					t.Fatal("discovery never started")
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			cancel()
+			select {
+			case err := <-result:
+				assertRejected(t, err, auth.ErrTokenExchange, context.Canceled.Error())
+			case <-time.After(2 * time.Second): // well below the 10 second client timeout
+				t.Fatal("cancelled caller kept waiting for discovery")
+			}
+
+			// The next caller gets the result of the attempt already running.
+			close(iss.discoveryGate)
+			if _, err := p.AuthorizeURL(context.Background(), "s", "c"); err != nil {
+				t.Fatalf("AuthorizeURL after the issuer answered: %v", err)
+			}
+			if n := iss.discoveryRequests.Load(); n != 1 {
+				t.Errorf("discovery requests = %d, want 1", n)
+			}
+		})
+	}
+}
+
+func TestAuthorizeURL_IncompleteDiscoveryDocument(t *testing.T) {
+	for _, field := range []string{"authorization_endpoint", "token_endpoint", "jwks_uri"} {
+		t.Run(field, func(t *testing.T) {
+			iss := newTestIssuer(t)
+			iss.discoveryOmit = field
+			p := New(iss.config())
+
+			for range 2 {
+				_, err := p.AuthorizeURL(context.Background(), "s", "c")
+				assertRejected(t, err, auth.ErrTokenExchange, field)
+			}
+			if n := iss.discoveryRequests.Load(); n != 2 {
+				t.Errorf("discovery requests = %d, want 2: the failure must not be cached", n)
+			}
+		})
 	}
 }
 
 func TestNew_DoesNotContactIssuer(t *testing.T) {
-	// Port 1 refuses connections, so any request here would fail.
-	if p := New(Config{Issuer: "http://127.0.0.1:1", ClientID: testClientID}); p == nil {
-		t.Fatal("New returned nil")
+	iss := newTestIssuer(t)
+	New(iss.config())
+	if n := iss.discoveryRequests.Load(); n != 0 {
+		t.Errorf("New made %d discovery requests, want 0", n)
 	}
 }
 
