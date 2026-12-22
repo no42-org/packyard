@@ -1,14 +1,12 @@
 # Admin API
 
-The admin API is reached at `https://admin.pkg.example.org/api/v1/` (or
-whatever value you set for `ADMIN_DOMAIN` in `.env`). Every endpoint other
-than `/api/v1/auth/login/{provider}` and `/api/v1/auth/callback/{provider}`
-requires an authenticated operator session.
+The admin API is reached at `https://admin.pkg.example.org/api/v1/` (or whatever value you set for `ADMIN_DOMAIN` in `.env`).
+Every endpoint other than `/api/v1/auth/login/{provider}`, `/api/v1/auth/callback/{provider}` and `/api/v1/auth/providers` requires an authenticated operator session.
 
-Operators sign in via OAuth (GitHub or Microsoft) and receive an HttpOnly,
-SameSite=Strict session cookie. Sessions are server-side and revocable; there
-is no API token or break-glass path. See [Operator
-onboarding](../ops/operator-onboarding.md) for the human workflow.
+Operators sign in via OAuth (GitHub, Microsoft or an OpenID Connect issuer) and receive an HttpOnly, SameSite=Strict session cookie.
+Sessions are server-side and revocable.
+There is no API token or break-glass path.
+See [Operator onboarding](../ops/operator-onboarding.md) for the human workflow.
 
 ## Authentication and session model
 
@@ -18,16 +16,32 @@ onboarding](../ops/operator-onboarding.md) for the human workflow.
 |--------|---------------------------------------|----------------------------------------------------------------|
 | `GET`  | `/api/v1/auth/login/github`           | Initiate the GitHub OAuth flow; sets a transient handle cookie |
 | `GET`  | `/api/v1/auth/login/microsoft`        | Initiate the Microsoft Entra OAuth flow                        |
+| `GET`  | `/api/v1/auth/login/oidc`             | Initiate the flow at the configured OIDC issuer                |
+| `GET`  | `/api/v1/auth/providers`              | List the configured login providers; no session required       |
 | `GET`  | `/api/v1/auth/callback/{provider}`    | OAuth callback — the IdP redirects the browser here            |
 | `POST` | `/api/v1/auth/logout`                 | Destroy the current session and clear the cookie               |
 | `GET`  | `/api/v1/auth/whoami`                 | Return the current operator's `{id, email, role, status, …}`   |
 
-Both login endpoints use the **Authorization Code + PKCE (S256)** flow. The
-`state` parameter and PKCE `code_verifier` are stored server-side and keyed
-by an opaque handle held in a short-lived cookie so the browser doesn't see
-the verifier. The callback validates the state, exchanges the code, resolves
-the operator by canonical email against the allowlist (`operators` table),
-and creates a session.
+All login endpoints use the **Authorization Code + PKCE (S256)** flow.
+The `state` parameter and PKCE `code_verifier` are stored server-side and keyed by an opaque handle held in a short-lived cookie so the browser doesn't see the verifier.
+The callback validates the state, exchanges the code, resolves the operator by canonical email against the allowlist (`operators` table), and creates a session.
+
+### Login providers
+
+`GET /api/v1/auth/providers` returns `200` with a JSON array of the configured providers, sorted by `name`.
+The array is empty when none is configured.
+
+```json
+[
+  {"name": "github", "label": "GitHub"},
+  {"name": "oidc", "label": "Pocket ID"}
+]
+```
+
+| Field   | Type   | Description |
+|---------|--------|-------------|
+| `name`  | string | `github`, `microsoft` or `oidc`. Use it in `/api/v1/auth/login/{name}`. |
+| `label` | string | Text for the login button. For `oidc` it is `PACKYARD_OIDC_NAME`, default `OIDC`. |
 
 ### Session cookie
 
@@ -57,14 +71,11 @@ client still has to carry a matching origin header.
 
 ### Rate limit
 
-The OAuth surface (`/api/v1/auth/login/{provider}` and
-`/api/v1/auth/callback/{provider}`) is rate-limited per source IP via a
-token bucket — **capacity 10, refill 1 request every 6 seconds**. Exceeding
-the bucket returns `429 RATE_LIMITED` and writes an `auth.rate_limited`
-audit row (coalesced per source IP within a 60-second window so a sustained
-attack does not flood the audit log). No other admin endpoints are
-rate-limited — they sit behind the session check, which already bounds
-unauthenticated abuse.
+The OAuth surface (`/api/v1/auth/login/{provider}` and `/api/v1/auth/callback/{provider}`) is rate-limited per source IP via a token bucket with **capacity 10, refill 1 request every 6 seconds**.
+Exceeding the bucket returns `429 RATE_LIMITED` and writes an `auth.rate_limited` audit row (coalesced per source IP within a 60-second window so a sustained attack does not flood the audit log).
+The public `/api/v1/auth/providers` endpoint is not rate-limited.
+No other admin endpoints are rate-limited either.
+They sit behind the session check, which already bounds unauthenticated abuse.
 
 ### Pagination
 
@@ -366,14 +377,14 @@ rejection).
 | `ROLE_DENIED`              | 403  | Role does not permit the requested operation               |
 | `OPERATOR_NOT_ALLOWED`     | 403  | Email is not in the operators allowlist                    |
 | `OPERATOR_DISABLED`        | 403  | Operator exists but `status = 'disabled'`                  |
-| `ORG_MEMBERSHIP_REQUIRED`  | 403  | OAuth user is not a member of the configured GitHub org    |
+| `ORG_MEMBERSHIP_REQUIRED`  | 403  | OAuth user is not in the configured GitHub organisation or Microsoft tenant |
 | `EMAIL_NOT_VERIFIED`       | 403  | OAuth provider returned an unverified email                |
 | `INVALID_OAUTH_STATE`      | 400  | OAuth `state` missing, mismatched, or replayed             |
 | `RATE_LIMITED`             | 429  | Token-bucket capacity exceeded on `/api/v1/auth/*`         |
 | `CSRF_DENIED`              | 403  | Origin / Referer does not match the configured admin host  |
 | `UNKNOWN_PROVIDER`         | 404  | OAuth path named an unconfigured provider                  |
 | `OAUTH_EXCHANGE_FAILED`    | 401  | OAuth code-for-token exchange failed                       |
-| `LOGIN_INIT_FAILED`        | 500  | Internal entropy or store failure starting an OAuth flow   |
+| `LOGIN_INIT_FAILED`        | 500  | The OAuth flow could not start. The usual cause is an unreachable or misconfigured OIDC issuer. An internal entropy failure also reports this code |
 | `OPERATOR_LOOKUP_FAILED`   | 500  | Backend store error resolving an operator                  |
 | `SESSION_CREATE_FAILED`    | 500  | Backend store error creating a session                     |
 | `SESSION_LOOKUP_FAILED`    | 500  | Transient backend error during session middleware lookup   |

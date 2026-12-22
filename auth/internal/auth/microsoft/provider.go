@@ -68,9 +68,10 @@ func New(cfg Config) *Provider {
 	return &Provider{cfg: cfg}
 }
 
-func (p *Provider) Name() string { return auth.ProviderMicrosoft }
+func (p *Provider) Name() string  { return auth.ProviderMicrosoft }
+func (p *Provider) Label() string { return "Microsoft" }
 
-func (p *Provider) AuthorizeURL(state, codeChallenge string) string {
+func (p *Provider) AuthorizeURL(_ context.Context, state, codeChallenge string) (string, error) {
 	q := url.Values{}
 	q.Set("client_id", p.cfg.ClientID)
 	q.Set("response_type", "code")
@@ -81,7 +82,7 @@ func (p *Provider) AuthorizeURL(state, codeChallenge string) string {
 	q.Set("code_challenge", codeChallenge)
 	q.Set("code_challenge_method", "S256")
 	return p.cfg.AuthorityBaseURL + "/" + url.PathEscape(p.cfg.TenantID) +
-		"/oauth2/v2.0/authorize?" + q.Encode()
+		"/oauth2/v2.0/authorize?" + q.Encode(), nil
 }
 
 type tokenResponse struct {

@@ -87,7 +87,10 @@ func TestProvider_New_PanicsWithoutAllowedOrg(t *testing.T) {
 
 func TestProvider_AuthorizeURL_ContainsRequiredParams(t *testing.T) {
 	p := New(Config{ClientID: "abc", RedirectURI: "https://r/cb", BaseAuthURL: "https://github.test", AllowedOrg: "no42-org"})
-	got := p.AuthorizeURL("state-val", "challenge-val")
+	got, err := p.AuthorizeURL(context.Background(), "state-val", "challenge-val")
+	if err != nil {
+		t.Fatalf("AuthorizeURL: %v", err)
+	}
 	for _, want := range []string{
 		"https://github.test/login/oauth/authorize?",
 		"client_id=abc",

@@ -9,6 +9,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -970,5 +972,227 @@ func TestUpdateComponent_EmptyPatchIsNoOp(t *testing.T) {
 	}
 	if got.Visibility != "private" {
 		t.Errorf("visibility changed by empty patch: %q", got.Visibility)
+	}
+}
+
+// ─── OIDC login provider ─────────────────────────────────────────────────────
+
+// createPreOIDCDatabase writes a database file whose operators table predates
+// the oidc provider, fills it with seed and returns its path. Foreign keys are
+// off, so seed may leave orphan rows.
+func createPreOIDCDatabase(t *testing.T, seed string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "packyard.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`
+		PRAGMA foreign_keys = OFF;
+		CREATE TABLE operators (
+			id                  TEXT PRIMARY KEY,
+			email               TEXT NOT NULL UNIQUE
+			                    CHECK (email <> '' AND email = lower(email) AND email LIKE '%_@_%'),
+			role                TEXT NOT NULL DEFAULT 'admin'
+			                    CHECK (role IN ('admin', 'readonly')),
+			status              TEXT NOT NULL DEFAULT 'active'
+			                    CHECK (status IN ('active', 'disabled')),
+			allowlisted_at      DATETIME NOT NULL,
+			allowlisted_by      TEXT,
+			last_login_at       DATETIME,
+			github_username     TEXT,
+			microsoft_upn       TEXT,
+			first_seen_provider TEXT CHECK (first_seen_provider IN ('github', 'microsoft'))
+		);
+		CREATE TABLE sessions (
+			id            TEXT PRIMARY KEY,
+			operator_id   TEXT NOT NULL REFERENCES operators(id) ON DELETE CASCADE,
+			created_at    DATETIME NOT NULL,
+			last_seen_at  DATETIME NOT NULL,
+			expires_at    DATETIME NOT NULL,
+			ip            TEXT,
+			user_agent    TEXT
+		);
+	` + seed); err != nil {
+		t.Fatalf("create old schema: %v", err)
+	}
+	return path
+}
+
+// TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions upgrades a database file
+// that predates the oidc provider. The operators table is rebuilt, so the test
+// guards the rows, the sessions that reference them and that foreign key.
+func TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions(t *testing.T) {
+	ctx := context.Background()
+	path := createPreOIDCDatabase(t, `
+		INSERT INTO operators (id, email, allowlisted_at, github_username, first_seen_provider)
+		VALUES ('op1', 'a@example.com', '2026-01-01T00:00:00Z', 'octo', 'github');
+		INSERT INTO sessions (id, operator_id, created_at, last_seen_at, expires_at)
+		VALUES ('sess1', 'op1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+	`)
+
+	open := func() *SQLiteStore {
+		t.Helper()
+		s, err := NewSQLiteStore(path)
+		if err != nil {
+			t.Fatalf("NewSQLiteStore: %v", err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	getOperator := func(s *SQLiteStore) *Operator {
+		t.Helper()
+		op, err := s.GetOperatorByEmail(ctx, "a@example.com")
+		if err != nil {
+			t.Fatalf("GetOperatorByEmail: %v", err)
+		}
+		return op
+	}
+	countSessions := func(s *SQLiteStore) int {
+		t.Helper()
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = 'sess1'`).Scan(&n); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		return n
+	}
+
+	s := open()
+	var enforced int
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&enforced); err != nil {
+		t.Fatalf("read foreign_keys: %v", err)
+	}
+	if enforced != 1 {
+		t.Errorf("after migration: foreign_keys = %d, want 1", enforced)
+	}
+	op := getOperator(s)
+	if op.GithubUsername != "octo" || op.FirstSeenProvider != "github" {
+		t.Errorf("after migration: got github_username=%q first_seen_provider=%q", op.GithubUsername, op.FirstSeenProvider)
+	}
+	if n := countSessions(s); n != 1 {
+		t.Fatalf("after migration: want 1 session, got %d", n)
+	}
+	if err := s.UpdateLoginProvider(ctx, "op1", "oidc", "ronny"); err != nil {
+		t.Fatalf("UpdateLoginProvider: %v", err)
+	}
+
+	// Reopening must find the table already migrated and leave the data alone.
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	s = open()
+	op = getOperator(s)
+	if op.OIDCUsername != "ronny" || op.GithubUsername != "octo" || op.FirstSeenProvider != "github" {
+		t.Errorf("after reopen: got oidc_username=%q github_username=%q first_seen_provider=%q",
+			op.OIDCUsername, op.GithubUsername, op.FirstSeenProvider)
+	}
+	if n := countSessions(s); n != 1 {
+		t.Fatalf("after reopen: want 1 session, got %d", n)
+	}
+
+	if _, err := s.db.Exec(`DELETE FROM operators WHERE id = 'op1'`); err != nil {
+		t.Fatalf("delete operator: %v", err)
+	}
+	if n := countSessions(s); n != 0 {
+		t.Errorf("expected session cascade-delete, got %d remaining", n)
+	}
+}
+
+// A session whose operator is gone must not stop the upgrade: the migration
+// deletes it and keeps everything else.
+func TestMigrateOperatorsOIDC_DropsOrphanSessions(t *testing.T) {
+	path := createPreOIDCDatabase(t, `
+		INSERT INTO operators (id, email, allowlisted_at)
+		VALUES ('op1', 'a@example.com', '2026-01-01T00:00:00Z');
+		INSERT INTO sessions (id, operator_id, created_at, last_seen_at, expires_at)
+		VALUES ('valid', 'op1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'),
+		       ('orphan', 'gone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+	`)
+
+	s, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.GetOperatorByEmail(context.Background(), "a@example.com"); err != nil {
+		t.Errorf("GetOperatorByEmail: %v", err)
+	}
+	var sessions string
+	if err := s.db.QueryRow(`SELECT group_concat(id) FROM sessions`).Scan(&sessions); err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if sessions != "valid" {
+		t.Errorf("sessions after migration = %q, want only the valid one", sessions)
+	}
+}
+
+// A violation the migration does not clean up must block every start, not only
+// the first one, and must leave the old table in place for the operator to
+// repair.
+func TestMigrateOperatorsOIDC_ViolationBlocksEveryStart(t *testing.T) {
+	path := createPreOIDCDatabase(t, `
+		INSERT INTO operators (id, email, allowlisted_at)
+		VALUES ('op1', 'a@example.com', '2026-01-01T00:00:00Z');
+		CREATE TABLE subscription_key (
+			id          TEXT PRIMARY KEY,
+			component   TEXT NOT NULL,
+			label       TEXT NOT NULL,
+			active      INTEGER NOT NULL DEFAULT 1,
+			created_at  DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+			expires_at  DATETIME,
+			usage_count INTEGER NOT NULL DEFAULT 0,
+			account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT
+		);
+		INSERT INTO subscription_key (id, component, label, account_id)
+		VALUES ('key1', 'core', 'orphan', 'gone');
+	`)
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		s, err := NewSQLiteStore(path)
+		if err == nil {
+			s.Close()
+			t.Fatalf("open %d: expected a foreign key error, got nil", attempt)
+		}
+		if !strings.Contains(err.Error(), "subscription_key") {
+			t.Errorf("open %d: error does not name the subscription_key table: %v", attempt, err)
+		}
+	}
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+	var migratedColumns, operators int
+	if err := db.QueryRow(
+		`SELECT (SELECT COUNT(*) FROM pragma_table_info('operators') WHERE name = 'oidc_username'),
+		        (SELECT COUNT(*) FROM operators)`,
+	).Scan(&migratedColumns, &operators); err != nil {
+		t.Fatalf("inspect operators: %v", err)
+	}
+	if migratedColumns != 0 || operators != 1 {
+		t.Errorf("operators table changed: oidc_username columns=%d rows=%d", migratedColumns, operators)
+	}
+}
+
+func TestUpdateLoginProvider_OIDC_FirstSeen(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	op, err := s.AllowlistOperator(ctx, "a@example.com", OperatorRoleAdmin, "bootstrap")
+	if err != nil {
+		t.Fatalf("AllowlistOperator: %v", err)
+	}
+	if err := s.UpdateLoginProvider(ctx, op.ID, "oidc", "ronny"); err != nil {
+		t.Fatalf("UpdateLoginProvider: %v", err)
+	}
+	got, err := s.GetOperator(ctx, op.ID)
+	if err != nil {
+		t.Fatalf("GetOperator: %v", err)
+	}
+	if got.FirstSeenProvider != "oidc" || got.OIDCUsername != "ronny" {
+		t.Errorf("got first_seen_provider=%q oidc_username=%q", got.FirstSeenProvider, got.OIDCUsername)
 	}
 }

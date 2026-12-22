@@ -16,6 +16,10 @@ import (
 	"time"
 )
 
+// operatorColumns is the SELECT list that scanOperator reads, in its order.
+const operatorColumns = `id, email, role, status, allowlisted_at, allowlisted_by,
+	last_login_at, github_username, microsoft_upn, oidc_username, first_seen_provider`
+
 // generateOperatorID returns a 32-char hex id (16 random bytes), same shape as
 // account ids.
 func generateOperatorID() (string, error) {
@@ -28,9 +32,7 @@ func generateOperatorID() (string, error) {
 
 func (s *SQLiteStore) GetOperator(ctx context.Context, id string) (*Operator, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, email, role, status, allowlisted_at, allowlisted_by,
-		        last_login_at, github_username, microsoft_upn, first_seen_provider
-		 FROM operators WHERE id = ?`, id)
+		`SELECT `+operatorColumns+` FROM operators WHERE id = ?`, id)
 	op, err := scanOperator(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("get operator: %w", ErrOperatorNotFound)
@@ -43,9 +45,7 @@ func (s *SQLiteStore) GetOperator(ctx context.Context, id string) (*Operator, er
 
 func (s *SQLiteStore) GetOperatorByEmail(ctx context.Context, email string) (*Operator, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, email, role, status, allowlisted_at, allowlisted_by,
-		        last_login_at, github_username, microsoft_upn, first_seen_provider
-		 FROM operators WHERE email = ?`, canonicalEmail(email))
+		`SELECT `+operatorColumns+` FROM operators WHERE email = ?`, canonicalEmail(email))
 	op, err := scanOperator(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("get operator by email: %w", ErrOperatorNotFound)
@@ -140,9 +140,7 @@ func (s *SQLiteStore) ChangeOperatorRole(ctx context.Context, id string, role Op
 // ListOperators returns operators ordered by allowlisted_at DESC, paginated.
 func (s *SQLiteStore) ListOperators(ctx context.Context, offset, limit int) ([]*Operator, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, email, role, status, allowlisted_at, allowlisted_by,
-		        last_login_at, github_username, microsoft_upn, first_seen_provider
-		 FROM operators
+		`SELECT `+operatorColumns+` FROM operators
 		 ORDER BY allowlisted_at DESC, id DESC
 		 LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {
@@ -202,9 +200,7 @@ func (s *SQLiteStore) UpdateOperatorAtomically(ctx context.Context, id string,
 	defer tx.Rollback() //nolint:errcheck
 
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, email, role, status, allowlisted_at, allowlisted_by,
-		        last_login_at, github_username, microsoft_upn, first_seen_provider
-		 FROM operators WHERE id = ?`, id)
+		`SELECT `+operatorColumns+` FROM operators WHERE id = ?`, id)
 	before, err := scanOperator(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, fmt.Errorf("update operator: %w", ErrOperatorNotFound)
@@ -257,9 +253,7 @@ func (s *SQLiteStore) UpdateOperatorAtomically(ctx context.Context, id string,
 	}
 
 	afterRow := tx.QueryRowContext(ctx,
-		`SELECT id, email, role, status, allowlisted_at, allowlisted_by,
-		        last_login_at, github_username, microsoft_upn, first_seen_provider
-		 FROM operators WHERE id = ?`, id)
+		`SELECT `+operatorColumns+` FROM operators WHERE id = ?`, id)
 	after, err := scanOperator(afterRow)
 	if err != nil {
 		return nil, nil, fmt.Errorf("update operator read after: %w", err)
@@ -313,13 +307,13 @@ func (s *SQLiteStore) UpdateLastLogin(ctx context.Context, id string, ts time.Ti
 }
 
 // UpdateLoginProvider opportunistically captures the provider-specific
-// identity (github_username or microsoft_upn) and sets first_seen_provider
-// on first OAuth login from that provider per D14. Idempotent:
+// identity (github_username, microsoft_upn or oidc_username) and sets
+// first_seen_provider on first OAuth login from that provider per D14. Idempotent:
 //   - first_seen_provider is only set when currently NULL
 //   - the provider-specific column is only set when currently NULL
 //
-// Calling this with an unknown providerName is a caller bug and is a no-op
-// (the CHECK constraint on first_seen_provider would otherwise reject it).
+// An unknown providerName is a caller bug and returns an error. An empty
+// providerUserID is a no-op.
 func (s *SQLiteStore) UpdateLoginProvider(ctx context.Context, id, providerName, providerUserID string) error {
 	if providerUserID == "" {
 		return nil
@@ -330,6 +324,8 @@ func (s *SQLiteStore) UpdateLoginProvider(ctx context.Context, id, providerName,
 		column = "github_username"
 	case "microsoft":
 		column = "microsoft_upn"
+	case "oidc":
+		column = "oidc_username"
 	default:
 		return fmt.Errorf("update login provider: unknown provider %q", providerName)
 	}
@@ -428,10 +424,12 @@ func scanOperator(s scanner) (*Operator, error) {
 		lastLoginAt       sql.NullString
 		githubUsername    sql.NullString
 		microsoftUPN      sql.NullString
+		oidcUsername      sql.NullString
 		firstSeenProvider sql.NullString
 	)
 	if err := s.Scan(&op.ID, &op.Email, &role, &status, &allowlistedAt,
-		&allowlistedBy, &lastLoginAt, &githubUsername, &microsoftUPN, &firstSeenProvider); err != nil {
+		&allowlistedBy, &lastLoginAt, &githubUsername, &microsoftUPN, &oidcUsername,
+		&firstSeenProvider); err != nil {
 		return nil, err
 	}
 	op.Role = OperatorRole(role)
@@ -456,6 +454,9 @@ func scanOperator(s scanner) (*Operator, error) {
 	}
 	if microsoftUPN.Valid {
 		op.MicrosoftUPN = microsoftUPN.String
+	}
+	if oidcUsername.Valid {
+		op.OIDCUsername = oidcUsername.String
 	}
 	if firstSeenProvider.Valid {
 		op.FirstSeenProvider = firstSeenProvider.String
