@@ -91,7 +91,10 @@ func TestProvider_New_PanicsWithoutTenantID(t *testing.T) {
 func TestProvider_AuthorizeURL_TenantInPath(t *testing.T) {
 	p := New(Config{TenantID: "abc", ClientID: "cid", RedirectURI: "https://r/cb",
 		AuthorityBaseURL: "https://login.microsoftonline.test"})
-	got := p.AuthorizeURL("state-v", "chall-v")
+	got, err := p.AuthorizeURL(context.Background(), "state-v", "chall-v")
+	if err != nil {
+		t.Fatalf("AuthorizeURL: %v", err)
+	}
 	if !strings.Contains(got, "/abc/oauth2/v2.0/authorize?") {
 		t.Errorf("AuthorizeURL missing tenant in path: %q", got)
 	}

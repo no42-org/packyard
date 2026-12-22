@@ -106,15 +106,19 @@ func (r *recordingLogoutAuditor) Write(_ context.Context, e audit.Entry) {
 type fakeProvider struct {
 	name       string
 	authURLFn  func(state, challenge string) string
+	authURLErr error
 	exchangeFn func(ctx context.Context, code, verifier string) (*auth.OAuthIdentity, error)
 }
 
 func (f *fakeProvider) Name() string { return f.name }
-func (f *fakeProvider) AuthorizeURL(state, challenge string) string {
-	if f.authURLFn != nil {
-		return f.authURLFn(state, challenge)
+func (f *fakeProvider) AuthorizeURL(_ context.Context, state, challenge string) (string, error) {
+	if f.authURLErr != nil {
+		return "", f.authURLErr
 	}
-	return "https://idp.test/authorize?state=" + state
+	if f.authURLFn != nil {
+		return f.authURLFn(state, challenge), nil
+	}
+	return "https://idp.test/authorize?state=" + state, nil
 }
 func (f *fakeProvider) Exchange(ctx context.Context, code, verifier string) (*auth.OAuthIdentity, error) {
 	return f.exchangeFn(ctx, code, verifier)
@@ -184,6 +188,21 @@ func TestAuth_Login_SetsHandleCookieAndRedirects(t *testing.T) {
 	}
 	if !foundHandle {
 		t.Error("login should set a packyard_oauth_handle cookie")
+	}
+}
+
+func TestLogin_AuthorizeURLError_RedirectsWithLoginInitFailed(t *testing.T) {
+	prov := &fakeProvider{name: "github", authURLErr: errors.New("issuer unreachable")}
+	h, _, _ := newAuthHandlerWithProvider(t, prov)
+	req := chiProviderReq(httptest.NewRequest(http.MethodGet, "/api/v1/auth/login/github", nil), "github")
+	w := httptest.NewRecorder()
+	h.Login(w, req)
+
+	assertLoginRedirect(t, w, "LOGIN_INIT_FAILED")
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "packyard_oauth_handle" && c.Value != "" {
+			t.Error("a failed login must not set a handle cookie")
+		}
 	}
 }
 

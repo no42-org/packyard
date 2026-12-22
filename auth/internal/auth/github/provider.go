@@ -81,7 +81,7 @@ func New(cfg Config) *Provider {
 
 func (p *Provider) Name() string { return auth.ProviderGitHub }
 
-func (p *Provider) AuthorizeURL(state, codeChallenge string) string {
+func (p *Provider) AuthorizeURL(_ context.Context, state, codeChallenge string) (string, error) {
 	q := url.Values{}
 	q.Set("client_id", p.cfg.ClientID)
 	q.Set("redirect_uri", p.cfg.RedirectURI)
@@ -90,7 +90,7 @@ func (p *Provider) AuthorizeURL(state, codeChallenge string) string {
 	q.Set("state", state)
 	q.Set("code_challenge", codeChallenge)
 	q.Set("code_challenge_method", "S256")
-	return p.cfg.BaseAuthURL + "/login/oauth/authorize?" + q.Encode()
+	return p.cfg.BaseAuthURL + "/login/oauth/authorize?" + q.Encode(), nil
 }
 
 // tokenResponse is the subset of GitHub's token-exchange response we care about.

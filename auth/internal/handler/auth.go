@@ -87,6 +87,16 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Built before any state is stored so a failure leaves nothing behind.
+	authorizeURL, err := provider.AuthorizeURL(r.Context(), state, auth.PKCECodeChallenge(verifier))
+	if err != nil {
+		h.Logger.Error("build authorize URL failed",
+			logsafe.Attr("provider", providerName),
+			slog.String("error", err.Error()))
+		redirectLoginError(w, r, "LOGIN_INIT_FAILED")
+		return
+	}
+
 	h.State.Put(handle, auth.StateEntry{
 		State:        state,
 		CodeVerifier: verifier,
@@ -103,7 +113,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	http.Redirect(w, r, provider.AuthorizeURL(state, auth.PKCECodeChallenge(verifier)), http.StatusFound)
+	http.Redirect(w, r, authorizeURL, http.StatusFound)
 }
 
 // ─── Callback ───────────────────────────────────────────────────────────────
