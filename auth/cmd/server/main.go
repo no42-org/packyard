@@ -24,6 +24,7 @@ import (
 	"github.com/no42-org/packyard-auth/internal/auth"
 	"github.com/no42-org/packyard-auth/internal/auth/github"
 	"github.com/no42-org/packyard-auth/internal/auth/microsoft"
+	"github.com/no42-org/packyard-auth/internal/auth/oidc"
 	"github.com/no42-org/packyard-auth/internal/handler"
 	"github.com/no42-org/packyard-auth/internal/metrics"
 	"github.com/no42-org/packyard-auth/internal/middleware"
@@ -113,6 +114,9 @@ func main() {
 	}
 	if ms := buildMicrosoftProvider(logger); ms != nil {
 		providers[auth.ProviderMicrosoft] = ms
+	}
+	if op := buildOIDCProvider(logger); op != nil {
+		providers[auth.ProviderOIDC] = op
 	}
 
 	// OAuth state store auto-starts its reaper; lifetime is tied to the
@@ -326,6 +330,33 @@ func buildMicrosoftProvider(logger *slog.Logger) auth.OAuthProvider {
 		ClientID:     id,
 		ClientSecret: secret,
 		RedirectURI:  redirect,
+	})
+}
+
+// buildOIDCProvider mirrors buildGitHubProvider for a generic OpenID Connect
+// issuer. PACKYARD_OIDC_NAME only labels the login button, so it is optional
+// and does not count as configuring the provider.
+func buildOIDCProvider(logger *slog.Logger) auth.OAuthProvider {
+	issuer := os.Getenv("PACKYARD_OIDC_ISSUER")
+	id := os.Getenv("PACKYARD_OIDC_CLIENT_ID")
+	secret := os.Getenv("PACKYARD_OIDC_CLIENT_SECRET")
+	redirect := os.Getenv("PACKYARD_OIDC_REDIRECT_URI")
+	any := issuer != "" || id != "" || secret != "" || redirect != ""
+	all := issuer != "" && id != "" && secret != "" && redirect != ""
+	if !any {
+		return nil
+	}
+	if !all {
+		logger.Error("oidc oauth provider is partially configured; require all of ISSUER/CLIENT_ID/CLIENT_SECRET/REDIRECT_URI together")
+		os.Exit(1)
+	}
+	logger.Info("oauth provider registered", slog.String("provider", auth.ProviderOIDC))
+	return oidc.New(oidc.Config{
+		Issuer:       issuer,
+		ClientID:     id,
+		ClientSecret: secret,
+		RedirectURI:  redirect,
+		Name:         os.Getenv("PACKYARD_OIDC_NAME"),
 	})
 }
 

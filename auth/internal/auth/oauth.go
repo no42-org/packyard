@@ -35,14 +35,16 @@ var (
 const (
 	ProviderGitHub    = "github"
 	ProviderMicrosoft = "microsoft"
+	ProviderOIDC      = "oidc"
 )
 
 // OAuthIdentity is the contract the OAuth callback receives from a provider
 // implementation. Email is the verified primary email, lowercased. OrgMember
 // is true when the provider has confirmed organisation/tenant membership
-// (GitHub: no42-org; Microsoft: configured tenant id) per D7's two-lock
-// requirement. ProviderUserID is the provider-specific identifier (GitHub
-// username or Microsoft UPN) and is stored opportunistically on the
+// (GitHub: no42-org; Microsoft: configured tenant id; OIDC: any verified token
+// from the configured issuer) per D7's two-lock requirement. ProviderUserID is
+// the provider-specific identifier (GitHub username, Microsoft UPN, or OIDC
+// preferred_username with sub as fallback) and is stored opportunistically on the
 // operators row for display purposes per D14.
 type OAuthIdentity struct {
 	Email          string
@@ -51,14 +53,14 @@ type OAuthIdentity struct {
 	Provider       string
 }
 
-// OAuthProvider is the boundary the OAuth login flow uses to talk to GitHub
-// and Microsoft. Concrete implementations live in
-// `auth/internal/auth/github` and `auth/internal/auth/microsoft`. Tests
+// OAuthProvider is the boundary the OAuth login flow uses to talk to a
+// login provider. Concrete implementations live in `auth/internal/auth/github`,
+// `auth/internal/auth/microsoft` and `auth/internal/auth/oidc`. Tests
 // substitute fakes — there is no real network access in the test suite per
 // the decision recorded in tasks.md.
 type OAuthProvider interface {
-	// Name returns the lowercase provider identifier ("github" or
-	// "microsoft"). Used to key the route, the audit details, and the
+	// Name returns the lowercase provider identifier ("github",
+	// "microsoft" or "oidc"). Used to key the route, the audit details, and the
 	// state-store entry.
 	Name() string
 	// Label returns the human-readable provider name that the login page
