@@ -1,14 +1,12 @@
 # Admin API
 
-The admin API is reached at `https://admin.pkg.example.org/api/v1/` (or
-whatever value you set for `ADMIN_DOMAIN` in `.env`). Every endpoint other
-than `/api/v1/auth/login/{provider}`, `/api/v1/auth/callback/{provider}` and
-`/api/v1/auth/providers` requires an authenticated operator session.
+The admin API is reached at `https://admin.pkg.example.org/api/v1/` (or whatever value you set for `ADMIN_DOMAIN` in `.env`).
+Every endpoint other than `/api/v1/auth/login/{provider}`, `/api/v1/auth/callback/{provider}` and `/api/v1/auth/providers` requires an authenticated operator session.
 
-Operators sign in via OAuth (GitHub, Microsoft or an OpenID Connect issuer) and receive an HttpOnly,
-SameSite=Strict session cookie. Sessions are server-side and revocable; there
-is no API token or break-glass path. See [Operator
-onboarding](../ops/operator-onboarding.md) for the human workflow.
+Operators sign in via OAuth (GitHub, Microsoft or an OpenID Connect issuer) and receive an HttpOnly, SameSite=Strict session cookie.
+Sessions are server-side and revocable.
+There is no API token or break-glass path.
+See [Operator onboarding](../ops/operator-onboarding.md) for the human workflow.
 
 ## Authentication and session model
 
@@ -24,12 +22,9 @@ onboarding](../ops/operator-onboarding.md) for the human workflow.
 | `POST` | `/api/v1/auth/logout`                 | Destroy the current session and clear the cookie               |
 | `GET`  | `/api/v1/auth/whoami`                 | Return the current operator's `{id, email, role, status, …}`   |
 
-All login endpoints use the **Authorization Code + PKCE (S256)** flow. The
-`state` parameter and PKCE `code_verifier` are stored server-side and keyed
-by an opaque handle held in a short-lived cookie so the browser doesn't see
-the verifier. The callback validates the state, exchanges the code, resolves
-the operator by canonical email against the allowlist (`operators` table),
-and creates a session.
+All login endpoints use the **Authorization Code + PKCE (S256)** flow.
+The `state` parameter and PKCE `code_verifier` are stored server-side and keyed by an opaque handle held in a short-lived cookie so the browser doesn't see the verifier.
+The callback validates the state, exchanges the code, resolves the operator by canonical email against the allowlist (`operators` table), and creates a session.
 
 ### Login providers
 
@@ -76,13 +71,9 @@ client still has to carry a matching origin header.
 
 ### Rate limit
 
-The OAuth surface (`/api/v1/auth/login/{provider}` and
-`/api/v1/auth/callback/{provider}`) is rate-limited per source IP via a
-token bucket — **capacity 10, refill 1 request every 6 seconds**. Exceeding
-the bucket returns `429 RATE_LIMITED` and writes an `auth.rate_limited`
-audit row (coalesced per source IP within a 60-second window so a sustained
-attack does not flood the audit log). The public
-`/api/v1/auth/providers` endpoint is not rate-limited.
+The OAuth surface (`/api/v1/auth/login/{provider}` and `/api/v1/auth/callback/{provider}`) is rate-limited per source IP via a token bucket with **capacity 10, refill 1 request every 6 seconds**.
+Exceeding the bucket returns `429 RATE_LIMITED` and writes an `auth.rate_limited` audit row (coalesced per source IP within a 60-second window so a sustained attack does not flood the audit log).
+The public `/api/v1/auth/providers` endpoint is not rate-limited.
 No other admin endpoints are rate-limited either.
 They sit behind the session check, which already bounds unauthenticated abuse.
 

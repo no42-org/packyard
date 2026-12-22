@@ -90,7 +90,7 @@ Packyard sends no nonce, so PKCE is what binds a login to the browser that start
 The steps below use [Pocket ID](https://pocket-id.org/docs).
 
 Use Pocket ID **2.12.0** or later.
-Releases from 2.2.0 up to 2.12.0 let a user obtain a verified flag for an address they do not own ([CVE-2026-115770](https://github.com/pocket-id/pocket-id/security/advisories/GHSA-rm8c-2cv8-jwf6)).
+Releases from 2.2.0 and before 2.12.0 let a user obtain a verified flag for an address they do not own ([CVE-2026-115770](https://github.com/pocket-id/pocket-id/security/advisories/GHSA-rm8c-2cv8-jwf6)).
 The labels and variable names below are from Pocket ID 3.x.
 Pocket ID 2.x names several of them differently.
 
@@ -140,17 +140,17 @@ Pocket ID 2.x names several of them differently.
 
    Each operator confirms their address through the link Pocket ID emails them.
    With **Optional**, they request it with **Send email**.
-   Addresses already marked as verified stay verified, so check existing accounts.
 
    **Without SMTP: Pocket ID trusts every address.**
 
-   - Turn on **Treat new addresses as verified** (`EMAILS_VERIFIED`) under **Administration → Configuration → Email**.
-   - Turn off **Self-service account editing** (`ALLOW_OWN_ACCOUNT_EDIT`) under **Administration → Configuration → General**.
+   - First, turn off **Self-service account editing** (`ALLOW_OWN_ACCOUNT_EDIT`) under **Administration → Configuration → General** and save.
+   - Then turn on **Treat new addresses as verified** (`EMAILS_VERIFIED`) under **Administration → Configuration → Email**.
    - Keep **Who can sign up** (`ALLOW_USER_SIGNUPS`) on **Only admins**, which is the default.
 
+   The order matters.
+   A user who changes their address after the second switch and before self-service editing is off gets a verified flag that stays.
    Pocket ID then reports new addresses as verified without checking them.
    Only a Pocket ID admin may be able to set an address.
-   For addresses that existed before, an admin ticks **Email address is verified** on the user's page.
 
    :::warning
    With **Treat new addresses as verified** on and **Self-service account editing** left on, any user in the operator group can take over an operator.
@@ -159,6 +159,48 @@ Pocket ID 2.x names several of them differently.
 
    If Pocket ID syncs users from LDAP, it reports their addresses as verified.
    Make sure users cannot change their own address in the directory.
+
+   **Check existing accounts (both setups).**
+   Changing a setting does not change the flag of accounts that already exist.
+   A flag obtained before an upgrade or before you locked down self-service editing survives in either setup.
+   Check that each address really belongs to that person before it is or stays verified.
+
+   - With SMTP, open each user's page and untick **Email address is verified** for any address you cannot vouch for.
+     The person then confirms the address again.
+   - Without SMTP, that checkbox is hidden, because **Email verification** is **Off**.
+     Changing the address in the admin UI does not set the flag either.
+     Set the flag through the Pocket ID API.
+
+   To set the flag through the API:
+
+   1. In Pocket ID, open **My account → Developers**, click **Manage** next to **API keys** and click **Create API key**.
+      Choose the **Full access** permissions, which changing an admin account needs.
+      If **Developers** is missing, turn on **API keys** under **Administration → Configuration → Features**.
+   2. Open the user's page under **Administration → Users** and copy the user ID from the end of the page URL.
+   3. Check the address, then set the flag.
+      Use `false` instead of `true` to clear it.
+
+      ```bash
+      export POCKET_ID_URL=https://id.example.org
+      export POCKET_ID_API_KEY=<api key>
+      export USER_ID=<user id>
+
+      curl -sS -X PATCH "$POCKET_ID_URL/api/users/$USER_ID" \
+        -H "X-API-Key: $POCKET_ID_API_KEY" \
+        -H 'Content-Type: application/json' \
+        -d '{"emailVerified":true}' | jq '{email, emailVerified}'
+      ```
+
+      Expected output:
+
+      ```json
+      {
+        "email": "new.operator@example.org",
+        "emailVerified": true
+      }
+      ```
+
+   4. Delete the API key when you are done.
 
 5. Allowlist each operator as described in [section 3](#3-allowlist-a-new-operator).
    The group only admits a person to the login.
@@ -313,9 +355,9 @@ There is no automatic remap. The mitigation is procedural:
   - `POST /api/v1/operators` to allowlist the new email as a fresh row, OR
   - SQL surgery (last resort, with a logged justification) to update the
     `email` column on the existing row.
-- The first approach is the documented path. The second preserves the
-  `github_username` / `microsoft_upn` / `oidc_username` linkage but bypasses the usual
-  audit trail. Prefer the first.
+- The first approach is the documented path.
+  The second preserves the `github_username` / `microsoft_upn` / `oidc_username` linkage but bypasses the usual audit trail.
+  Prefer the first.
 
 ### 7.2 Session lifetime expectations
 
@@ -349,8 +391,7 @@ The issuer decides who may log in to the client, so restrict the client there.
 The `/admin/login` chooser shows one button for each configured provider.
 The operator can use any of them.
 The per-provider identity columns (`github_username` / `microsoft_upn` / `oidc_username`) accumulate independently.
-`first_seen_provider` records whichever was used first and is never
-overwritten.
+`first_seen_provider` records whichever was used first and is never overwritten.
 
 An unreachable OIDC issuer blocks OIDC logins but not package serving.
 The auth service reads the issuer's discovery document on the first login, not at startup, and retries on the next attempt if that fails.
