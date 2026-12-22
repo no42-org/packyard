@@ -6,7 +6,7 @@ identity provider" to "able to administer the Packyard service."
 The model is **email-joined OAuth**:
 
 1. An existing admin allowlists the new operator's email address.
-2. The operator signs in via GitHub or Microsoft.
+2. The operator signs in via GitHub, Microsoft or an OpenID Connect issuer.
 3. The auth service looks up the operator row by canonical email and binds
    the OAuth identity to it on first login.
 
@@ -17,11 +17,10 @@ admin action is attributed to a specific operator and audited.
 
 ## 1. Register the IdP apps (one-time, per deployment)
 
-The auth service supports **GitHub** and **Microsoft Entra (Azure AD)**
-providers. You can configure either or both. Each provider requires the
-**complete** environment-variable set listed below — a partial configuration
-fails the auth service at startup rather than registering a half-broken
-provider.
+The auth service supports **GitHub**, **Microsoft Entra (Azure AD)** and one generic **OpenID Connect (OIDC)** issuer.
+Configure any combination of them.
+Each provider requires its **complete** environment-variable set listed below.
+A partial configuration stops the auth service at startup.
 
 ### 1.1 GitHub OAuth app
 
@@ -83,6 +82,87 @@ PACKYARD_MICROSOFT_TENANT_ID=<tenant id>
 
 The tenant id is compared case-insensitively against the `tid` claim in
 the ID token; tokens from any other tenant are rejected.
+
+### 1.3 Generic OIDC (Pocket ID)
+
+Any OIDC issuer works if it supports discovery and enforces PKCE.
+Packyard sends no nonce, so PKCE is what binds a login to the browser that started it.
+The steps below use [Pocket ID](https://pocket-id.org/docs).
+
+Use Pocket ID **2.12.0** or later.
+Releases from 2.2.0 up to 2.12.0 let a user obtain a verified flag for an address they do not own ([CVE-2026-115770](https://github.com/pocket-id/pocket-id/security/advisories/GHSA-rm8c-2cv8-jwf6)).
+The labels and variable names below are from Pocket ID 3.x.
+Pocket ID 2.x names several of them differently.
+
+1. Create the client.
+   - Open **Administration → Clients** and click **Add client**.
+   - Enter a **Name** and leave **Client type** on **Confidential**.
+   - Set **Callback URL** to `https://admin.pkg.example.org/api/v1/auth/callback/oidc`.
+   - Click **Create client** and copy the **Client secret**. Pocket ID shows it only once.
+   - On the **General** tab, turn on **PKCE** under **Security** and click **Save**.
+
+2. Set the variables in `.env`.
+   Copy the **Client ID** and the **Issuer** from **Connection details** on the client page.
+
+   ```dotenv
+   PACKYARD_OIDC_ISSUER=https://id.example.org
+   PACKYARD_OIDC_CLIENT_ID=<client id>
+   PACKYARD_OIDC_CLIENT_SECRET=<client secret>
+   PACKYARD_OIDC_REDIRECT_URI=https://admin.pkg.example.org/api/v1/auth/callback/oidc
+   PACKYARD_OIDC_NAME=Pocket ID
+   ```
+
+   The issuer is the Pocket ID base URL, exactly as its `/.well-known/openid-configuration` reports it in `issuer`.
+   It must be an `https` URL.
+   Plain `http` is accepted only for a loopback host, for local testing.
+   Under Compose, `localhost` is the auth container itself.
+   The loopback exception therefore only works when the auth binary runs directly on the host or shares a network namespace with the issuer.
+   Any other non-HTTPS issuer stops the auth service at startup.
+
+3. Restrict the client to your operators.
+   - Open the client's **Access** tab.
+   - Under **Who can sign in**, keep **Selected groups** and tick the group that holds your operators.
+   - Click **Save**.
+
+   A new client admits nobody until you choose.
+   Do not pick **All users**.
+
+4. Make Pocket ID vouch for email addresses.
+   Packyard requires `email_verified: true` and matches operators by email alone.
+   This step decides who can sign in as whom.
+   Pick one of the two setups.
+
+   **Preferred: Pocket ID verifies each address (needs SMTP).**
+
+   - Turn emails on under **Administration → Configuration → Email** (`SMTP_ENABLED`).
+   - On the same tab, set **Email verification** (`EMAIL_VERIFICATION`) to **Optional** or **Required**.
+   - Leave **Treat new addresses as verified** (`EMAILS_VERIFIED`) off.
+
+   Each operator confirms their address through the link Pocket ID emails them.
+   With **Optional**, they request it with **Send email**.
+   Addresses already marked as verified stay verified, so check existing accounts.
+
+   **Without SMTP: Pocket ID trusts every address.**
+
+   - Turn on **Treat new addresses as verified** (`EMAILS_VERIFIED`) under **Administration → Configuration → Email**.
+   - Turn off **Self-service account editing** (`ALLOW_OWN_ACCOUNT_EDIT`) under **Administration → Configuration → General**.
+   - Keep **Who can sign up** (`ALLOW_USER_SIGNUPS`) on **Only admins**, which is the default.
+
+   Pocket ID then reports new addresses as verified without checking them.
+   Only a Pocket ID admin may be able to set an address.
+   For addresses that existed before, an admin ticks **Email address is verified** on the user's page.
+
+   :::warning
+   With **Treat new addresses as verified** on and **Self-service account editing** left on, any user in the operator group can take over an operator.
+   They change their address to an allowlisted one that has no Pocket ID account and sign in as that operator.
+   :::
+
+   If Pocket ID syncs users from LDAP, it reports their addresses as verified.
+   Make sure users cannot change their own address in the directory.
+
+5. Allowlist each operator as described in [section 3](#3-allowlist-a-new-operator).
+   The group only admits a person to the login.
+   The Packyard allowlist still decides who gets in.
 
 ---
 
@@ -152,6 +232,7 @@ buttons. After successful OAuth:
    - `last_login_at` (always updated)
    - `github_username` (set on first GitHub login; never overwritten)
    - `microsoft_upn` (set on first Microsoft login; never overwritten)
+   - `oidc_username` (set on first OIDC login from `preferred_username`, or `sub` when that is absent; never overwritten)
    - `first_seen_provider` (set to whichever provider was used first)
 
 A `login.success` audit row is written. The session is good for 24 hours
@@ -233,7 +314,7 @@ There is no automatic remap. The mitigation is procedural:
   - SQL surgery (last resort, with a logged justification) to update the
     `email` column on the existing row.
 - The first approach is the documented path. The second preserves the
-  `github_username` / `microsoft_upn` linkage but bypasses the usual
+  `github_username` / `microsoft_upn` / `oidc_username` linkage but bypasses the usual
   audit trail. Prefer the first.
 
 ### 7.2 Session lifetime expectations
@@ -251,7 +332,7 @@ the session — it just drops the cookie locally; the server-side row stays
 until idle expiry. This is intentional so a transient network blip does
 not log everyone out.
 
-### 7.3 Org membership (GitHub only)
+### 7.3 Membership checks differ by provider
 
 A GitHub user whose email is allowlisted but who is **not** an active
 member of `PACKYARD_GITHUB_ORG` is rejected with `ORG_MEMBERSHIP_REQUIRED`.
@@ -259,13 +340,20 @@ If a previously-active operator leaves the GitHub org, their next OAuth
 login fails — disable them in the allowlist as well to make the audit log
 consistent.
 
-### 7.4 Both providers configured? The operator picks at login time
+Microsoft logins are limited to `PACKYARD_MICROSOFT_TENANT_ID`.
+OIDC has no separate membership check in Packyard.
+The issuer decides who may log in to the client, so restrict the client there.
 
-If both GitHub and Microsoft are configured, the `/admin/login` chooser
-shows both. The operator can use either; the per-provider identity
-columns (`github_username` / `microsoft_upn`) accumulate independently.
+### 7.4 Several providers configured? The operator picks at login time
+
+The `/admin/login` chooser shows one button for each configured provider.
+The operator can use any of them.
+The per-provider identity columns (`github_username` / `microsoft_upn` / `oidc_username`) accumulate independently.
 `first_seen_provider` records whichever was used first and is never
 overwritten.
+
+An unreachable OIDC issuer blocks OIDC logins but not package serving.
+The auth service reads the issuer's discovery document on the first login, not at startup, and retries on the next attempt if that fails.
 
 ---
 

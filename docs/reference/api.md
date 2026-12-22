@@ -2,10 +2,10 @@
 
 The admin API is reached at `https://admin.pkg.example.org/api/v1/` (or
 whatever value you set for `ADMIN_DOMAIN` in `.env`). Every endpoint other
-than `/api/v1/auth/login/{provider}` and `/api/v1/auth/callback/{provider}`
-requires an authenticated operator session.
+than `/api/v1/auth/login/{provider}`, `/api/v1/auth/callback/{provider}` and
+`/api/v1/auth/providers` requires an authenticated operator session.
 
-Operators sign in via OAuth (GitHub or Microsoft) and receive an HttpOnly,
+Operators sign in via OAuth (GitHub, Microsoft or an OpenID Connect issuer) and receive an HttpOnly,
 SameSite=Strict session cookie. Sessions are server-side and revocable; there
 is no API token or break-glass path. See [Operator
 onboarding](../ops/operator-onboarding.md) for the human workflow.
@@ -18,16 +18,35 @@ onboarding](../ops/operator-onboarding.md) for the human workflow.
 |--------|---------------------------------------|----------------------------------------------------------------|
 | `GET`  | `/api/v1/auth/login/github`           | Initiate the GitHub OAuth flow; sets a transient handle cookie |
 | `GET`  | `/api/v1/auth/login/microsoft`        | Initiate the Microsoft Entra OAuth flow                        |
+| `GET`  | `/api/v1/auth/login/oidc`             | Initiate the flow at the configured OIDC issuer                |
+| `GET`  | `/api/v1/auth/providers`              | List the configured login providers; no session required       |
 | `GET`  | `/api/v1/auth/callback/{provider}`    | OAuth callback — the IdP redirects the browser here            |
 | `POST` | `/api/v1/auth/logout`                 | Destroy the current session and clear the cookie               |
 | `GET`  | `/api/v1/auth/whoami`                 | Return the current operator's `{id, email, role, status, …}`   |
 
-Both login endpoints use the **Authorization Code + PKCE (S256)** flow. The
+All login endpoints use the **Authorization Code + PKCE (S256)** flow. The
 `state` parameter and PKCE `code_verifier` are stored server-side and keyed
 by an opaque handle held in a short-lived cookie so the browser doesn't see
 the verifier. The callback validates the state, exchanges the code, resolves
 the operator by canonical email against the allowlist (`operators` table),
 and creates a session.
+
+### Login providers
+
+`GET /api/v1/auth/providers` returns `200` with a JSON array of the configured providers, sorted by `name`.
+The array is empty when none is configured.
+
+```json
+[
+  {"name": "github", "label": "GitHub"},
+  {"name": "oidc", "label": "Pocket ID"}
+]
+```
+
+| Field   | Type   | Description |
+|---------|--------|-------------|
+| `name`  | string | `github`, `microsoft` or `oidc`. Use it in `/api/v1/auth/login/{name}`. |
+| `label` | string | Text for the login button. For `oidc` it is `PACKYARD_OIDC_NAME`, default `OIDC`. |
 
 ### Session cookie
 
@@ -62,9 +81,10 @@ The OAuth surface (`/api/v1/auth/login/{provider}` and
 token bucket — **capacity 10, refill 1 request every 6 seconds**. Exceeding
 the bucket returns `429 RATE_LIMITED` and writes an `auth.rate_limited`
 audit row (coalesced per source IP within a 60-second window so a sustained
-attack does not flood the audit log). No other admin endpoints are
-rate-limited — they sit behind the session check, which already bounds
-unauthenticated abuse.
+attack does not flood the audit log). The public
+`/api/v1/auth/providers` endpoint is not rate-limited.
+No other admin endpoints are rate-limited either.
+They sit behind the session check, which already bounds unauthenticated abuse.
 
 ### Pagination
 
