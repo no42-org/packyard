@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
 )
 
@@ -970,5 +971,135 @@ func TestUpdateComponent_EmptyPatchIsNoOp(t *testing.T) {
 	}
 	if got.Visibility != "private" {
 		t.Errorf("visibility changed by empty patch: %q", got.Visibility)
+	}
+}
+
+// ─── OIDC login provider ─────────────────────────────────────────────────────
+
+// TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions upgrades a database file
+// that predates the oidc provider. The operators table is rebuilt, so the test
+// guards the rows, the sessions that reference them and that foreign key.
+func TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "packyard.db")
+
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { old.Close() })
+	if _, err := old.Exec(`
+		CREATE TABLE operators (
+			id                  TEXT PRIMARY KEY,
+			email               TEXT NOT NULL UNIQUE
+			                    CHECK (email <> '' AND email = lower(email) AND email LIKE '%_@_%'),
+			role                TEXT NOT NULL DEFAULT 'admin'
+			                    CHECK (role IN ('admin', 'readonly')),
+			status              TEXT NOT NULL DEFAULT 'active'
+			                    CHECK (status IN ('active', 'disabled')),
+			allowlisted_at      DATETIME NOT NULL,
+			allowlisted_by      TEXT,
+			last_login_at       DATETIME,
+			github_username     TEXT,
+			microsoft_upn       TEXT,
+			first_seen_provider TEXT CHECK (first_seen_provider IN ('github', 'microsoft'))
+		);
+		CREATE TABLE sessions (
+			id            TEXT PRIMARY KEY,
+			operator_id   TEXT NOT NULL REFERENCES operators(id) ON DELETE CASCADE,
+			created_at    DATETIME NOT NULL,
+			last_seen_at  DATETIME NOT NULL,
+			expires_at    DATETIME NOT NULL,
+			ip            TEXT,
+			user_agent    TEXT
+		);
+		INSERT INTO operators (id, email, allowlisted_at, github_username, first_seen_provider)
+		VALUES ('op1', 'a@example.com', '2026-01-01T00:00:00Z', 'octo', 'github');
+		INSERT INTO sessions (id, operator_id, created_at, last_seen_at, expires_at)
+		VALUES ('sess1', 'op1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+	`); err != nil {
+		t.Fatalf("create old schema: %v", err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatalf("close old db: %v", err)
+	}
+
+	open := func() *SQLiteStore {
+		t.Helper()
+		s, err := NewSQLiteStore(path)
+		if err != nil {
+			t.Fatalf("NewSQLiteStore: %v", err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	getOperator := func(s *SQLiteStore) *Operator {
+		t.Helper()
+		op, err := s.GetOperatorByEmail(ctx, "a@example.com")
+		if err != nil {
+			t.Fatalf("GetOperatorByEmail: %v", err)
+		}
+		return op
+	}
+	countSessions := func(s *SQLiteStore) int {
+		t.Helper()
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = 'sess1'`).Scan(&n); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		return n
+	}
+
+	s := open()
+	op := getOperator(s)
+	if op.GithubUsername != "octo" || op.FirstSeenProvider != "github" {
+		t.Errorf("after migration: got github_username=%q first_seen_provider=%q", op.GithubUsername, op.FirstSeenProvider)
+	}
+	if n := countSessions(s); n != 1 {
+		t.Fatalf("after migration: want 1 session, got %d", n)
+	}
+	if err := s.UpdateLoginProvider(ctx, "op1", "oidc", "ronny"); err != nil {
+		t.Fatalf("UpdateLoginProvider: %v", err)
+	}
+
+	// Reopening must find the table already migrated and leave the data alone.
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	s = open()
+	op = getOperator(s)
+	if op.OIDCUsername != "ronny" || op.GithubUsername != "octo" || op.FirstSeenProvider != "github" {
+		t.Errorf("after reopen: got oidc_username=%q github_username=%q first_seen_provider=%q",
+			op.OIDCUsername, op.GithubUsername, op.FirstSeenProvider)
+	}
+	if n := countSessions(s); n != 1 {
+		t.Fatalf("after reopen: want 1 session, got %d", n)
+	}
+
+	if _, err := s.db.Exec(`DELETE FROM operators WHERE id = 'op1'`); err != nil {
+		t.Fatalf("delete operator: %v", err)
+	}
+	if n := countSessions(s); n != 0 {
+		t.Errorf("expected session cascade-delete, got %d remaining", n)
+	}
+}
+
+func TestUpdateLoginProvider_OIDC_FirstSeen(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	op, err := s.AllowlistOperator(ctx, "a@example.com", OperatorRoleAdmin, "bootstrap")
+	if err != nil {
+		t.Fatalf("AllowlistOperator: %v", err)
+	}
+	if err := s.UpdateLoginProvider(ctx, op.ID, "oidc", "ronny"); err != nil {
+		t.Fatalf("UpdateLoginProvider: %v", err)
+	}
+	got, err := s.GetOperator(ctx, op.ID)
+	if err != nil {
+		t.Fatalf("GetOperator: %v", err)
+	}
+	if got.FirstSeenProvider != "oidc" || got.OIDCUsername != "ronny" {
+		t.Errorf("got first_seen_provider=%q oidc_username=%q", got.FirstSeenProvider, got.OIDCUsername)
 	}
 }

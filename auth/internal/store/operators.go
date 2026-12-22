@@ -18,7 +18,7 @@ import (
 
 // operatorColumns is the SELECT list that scanOperator reads, in its order.
 const operatorColumns = `id, email, role, status, allowlisted_at, allowlisted_by,
-	last_login_at, github_username, microsoft_upn, first_seen_provider`
+	last_login_at, github_username, microsoft_upn, oidc_username, first_seen_provider`
 
 // generateOperatorID returns a 32-char hex id (16 random bytes), same shape as
 // account ids.
@@ -307,13 +307,13 @@ func (s *SQLiteStore) UpdateLastLogin(ctx context.Context, id string, ts time.Ti
 }
 
 // UpdateLoginProvider opportunistically captures the provider-specific
-// identity (github_username or microsoft_upn) and sets first_seen_provider
-// on first OAuth login from that provider per D14. Idempotent:
+// identity (github_username, microsoft_upn or oidc_username) and sets
+// first_seen_provider on first OAuth login from that provider per D14. Idempotent:
 //   - first_seen_provider is only set when currently NULL
 //   - the provider-specific column is only set when currently NULL
 //
-// Calling this with an unknown providerName is a caller bug and is a no-op
-// (the CHECK constraint on first_seen_provider would otherwise reject it).
+// An unknown providerName is a caller bug and returns an error. An empty
+// providerUserID is a no-op.
 func (s *SQLiteStore) UpdateLoginProvider(ctx context.Context, id, providerName, providerUserID string) error {
 	if providerUserID == "" {
 		return nil
@@ -324,6 +324,8 @@ func (s *SQLiteStore) UpdateLoginProvider(ctx context.Context, id, providerName,
 		column = "github_username"
 	case "microsoft":
 		column = "microsoft_upn"
+	case "oidc":
+		column = "oidc_username"
 	default:
 		return fmt.Errorf("update login provider: unknown provider %q", providerName)
 	}
@@ -422,10 +424,12 @@ func scanOperator(s scanner) (*Operator, error) {
 		lastLoginAt       sql.NullString
 		githubUsername    sql.NullString
 		microsoftUPN      sql.NullString
+		oidcUsername      sql.NullString
 		firstSeenProvider sql.NullString
 	)
 	if err := s.Scan(&op.ID, &op.Email, &role, &status, &allowlistedAt,
-		&allowlistedBy, &lastLoginAt, &githubUsername, &microsoftUPN, &firstSeenProvider); err != nil {
+		&allowlistedBy, &lastLoginAt, &githubUsername, &microsoftUPN, &oidcUsername,
+		&firstSeenProvider); err != nil {
 		return nil, err
 	}
 	op.Role = OperatorRole(role)
@@ -450,6 +454,9 @@ func scanOperator(s scanner) (*Operator, error) {
 	}
 	if microsoftUPN.Valid {
 		op.MicrosoftUPN = microsoftUPN.String
+	}
+	if oidcUsername.Valid {
+		op.OIDCUsername = oidcUsername.String
 	}
 	if firstSeenProvider.Valid {
 		op.FirstSeenProvider = firstSeenProvider.String

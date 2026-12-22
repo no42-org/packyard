@@ -28,6 +28,25 @@ import (
 // as operators issue replacement keys under proper customer accounts.
 const legacyAccountID = "legacy"
 
+// operatorsDefinition is the body of the operators table. Fresh installs and
+// migrateOperatorsOIDC both create the table from it.
+const operatorsDefinition = `(
+	id                  TEXT PRIMARY KEY,
+	email               TEXT NOT NULL UNIQUE
+	                    CHECK (email <> '' AND email = lower(email) AND email LIKE '%_@_%'),
+	role                TEXT NOT NULL DEFAULT 'admin'
+	                    CHECK (role IN ('admin', 'readonly')),
+	status              TEXT NOT NULL DEFAULT 'active'
+	                    CHECK (status IN ('active', 'disabled')),
+	allowlisted_at      DATETIME NOT NULL,
+	allowlisted_by      TEXT,
+	last_login_at       DATETIME,
+	github_username     TEXT,
+	microsoft_upn       TEXT,
+	oidc_username       TEXT,
+	first_seen_provider TEXT CHECK (first_seen_provider IN ('github', 'microsoft', 'oidc'))
+)`
+
 const schema = `
 CREATE TABLE IF NOT EXISTS accounts (
 	id                     TEXT PRIMARY KEY,
@@ -41,21 +60,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email);
 
-CREATE TABLE IF NOT EXISTS operators (
-	id                  TEXT PRIMARY KEY,
-	email               TEXT NOT NULL UNIQUE
-	                    CHECK (email <> '' AND email = lower(email) AND email LIKE '%_@_%'),
-	role                TEXT NOT NULL DEFAULT 'admin'
-	                    CHECK (role IN ('admin', 'readonly')),
-	status              TEXT NOT NULL DEFAULT 'active'
-	                    CHECK (status IN ('active', 'disabled')),
-	allowlisted_at      DATETIME NOT NULL,
-	allowlisted_by      TEXT,
-	last_login_at       DATETIME,
-	github_username     TEXT,
-	microsoft_upn       TEXT,
-	first_seen_provider TEXT CHECK (first_seen_provider IN ('github', 'microsoft'))
-);
+CREATE TABLE IF NOT EXISTS operators ` + operatorsDefinition + `;
 
 CREATE TABLE IF NOT EXISTS sessions (
 	id            TEXT PRIMARY KEY,
@@ -154,6 +159,11 @@ func NewSQLiteStore(path string) (*SQLiteStore, error) {
 	}
 
 	if err := migrateSubscriptionKeyAccountID(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+
+	if err := migrateOperatorsOIDC(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -289,6 +299,40 @@ func rebuildSubscriptionKeyNotNull(db *sql.DB) error {
 	}
 	if err := rebuildTable(db, stmts); err != nil {
 		return fmt.Errorf("rebuild subscription_key: %w", err)
+	}
+	return nil
+}
+
+// migrateOperatorsOIDC lets an existing operators table record the oidc login
+// provider: it adds oidc_username and widens the first_seen_provider CHECK.
+// Operators and their sessions are kept. A no-op once oidc_username exists.
+func migrateOperatorsOIDC(db *sql.DB) error {
+	var migrated bool
+	if err := db.QueryRow(
+		`SELECT COUNT(*) > 0 FROM pragma_table_info('operators') WHERE name = 'oidc_username'`,
+	).Scan(&migrated); err != nil {
+		return fmt.Errorf("inspect operators: %w", err)
+	}
+	if migrated {
+		return nil
+	}
+
+	// SQLite cannot alter a CHECK, so the table is replaced. Build the new one
+	// under a temporary name and rename it into place. Renaming operators away
+	// first would rewrite the foreign key in sessions to follow it.
+	stmts := []string{
+		`DROP TABLE IF EXISTS operators_new`,
+		`CREATE TABLE operators_new ` + operatorsDefinition,
+		`INSERT INTO operators_new (id, email, role, status, allowlisted_at, allowlisted_by,
+		   last_login_at, github_username, microsoft_upn, first_seen_provider)
+		 SELECT id, email, role, status, allowlisted_at, allowlisted_by,
+		   last_login_at, github_username, microsoft_upn, first_seen_provider
+		 FROM operators`,
+		`DROP TABLE operators`,
+		`ALTER TABLE operators_new RENAME TO operators`,
+	}
+	if err := rebuildTable(db, stmts); err != nil {
+		return fmt.Errorf("rebuild operators: %w", err)
 	}
 	return nil
 }

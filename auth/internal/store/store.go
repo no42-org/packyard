@@ -176,6 +176,7 @@ type Operator struct {
 	LastLoginAt       *time.Time     `json:"last_login_at,omitempty"`
 	GithubUsername    string         `json:"github_username,omitempty"`
 	MicrosoftUPN      string         `json:"microsoft_upn,omitempty"`
+	OIDCUsername      string         `json:"oidc_username,omitempty"`
 	FirstSeenProvider string         `json:"first_seen_provider,omitempty"`
 }
 
@@ -231,7 +232,7 @@ type OperatorStore interface {
 	// login. Called from the callback success path.
 	UpdateLastLogin(ctx context.Context, id string, ts time.Time) error
 	// UpdateLoginProvider opportunistically populates the provider-specific
-	// identity columns (github_username / microsoft_upn) and
+	// identity columns (github_username / microsoft_upn / oidc_username) and
 	// first_seen_provider on first OAuth login from a given provider per
 	// D14. Idempotent: re-running with the same provider+id is a no-op.
 	UpdateLoginProvider(ctx context.Context, id string, providerName, providerUserID string) error
