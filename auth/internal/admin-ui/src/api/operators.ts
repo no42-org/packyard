@@ -20,6 +20,7 @@ export interface Operator {
   last_login_at?: string;
   github_username?: string;
   microsoft_upn?: string;
+  oidc_username?: string;
   first_seen_provider?: string;
 }
 

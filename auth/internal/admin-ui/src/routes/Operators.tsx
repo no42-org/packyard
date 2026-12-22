@@ -117,6 +117,7 @@ function OperatorRow({ op }: { op: Operator }) {
         {op.first_seen_provider ?? <span className="muted">—</span>}
         {op.github_username && <div className="muted">gh: {op.github_username}</div>}
         {op.microsoft_upn && <div className="muted">ms: {op.microsoft_upn}</div>}
+        {op.oidc_username && <div className="muted">oidc: {op.oidc_username}</div>}
       </td>
       <td>{new Date(op.allowlisted_at).toLocaleDateString()}</td>
       <td>
