@@ -82,7 +82,7 @@ ADMIN_DOMAIN=admin.pkg.example.org
 # onboarding guide for the full flow.
 PACKYARD_BOOTSTRAP_OPERATOR_EMAIL=ops@example.org
 
-# OAuth providers — configure at least one; configure both for redundancy.
+# OAuth providers. Configure at least one. A second one gives redundancy.
 # Every variable in a provider's group must be set together; partial config
 # fails the auth service at startup.
 
@@ -98,6 +98,14 @@ PACKYARD_MICROSOFT_CLIENT_SECRET=<from Entra app registration>
 PACKYARD_MICROSOFT_REDIRECT_URI=https://admin.pkg.example.org/api/v1/auth/callback/microsoft
 PACKYARD_MICROSOFT_TENANT_ID=<from Entra directory>
 
+# Generic OIDC issuer such as Pocket ID. PACKYARD_OIDC_NAME is optional and
+# labels the login button (default: OIDC).
+PACKYARD_OIDC_ISSUER=https://id.example.org
+PACKYARD_OIDC_CLIENT_ID=<from the OIDC client>
+PACKYARD_OIDC_CLIENT_SECRET=<from the OIDC client>
+PACKYARD_OIDC_REDIRECT_URI=https://admin.pkg.example.org/api/v1/auth/callback/oidc
+PACKYARD_OIDC_NAME=Pocket ID
+
 # Forward-auth public-component cache TTL (optional; unset = 30s, 0 disables,
 # max 1h). See docs/reference/configuration.md.
 #PACKYARD_PUBLIC_COMPONENT_CACHE_TTL=30s
@@ -107,9 +115,8 @@ RUSTFS_ACCESS_KEY=<generate>
 RUSTFS_SECRET_KEY=<generate>
 ```
 
-See [Operator onboarding §1](operator-onboarding.md#1-register-the-idp-apps-one-time-per-deployment)
-for how to register the GitHub and Microsoft applications and obtain the
-client id / secret / tenant id values.
+Keep only the groups of the providers you use.
+See [Operator onboarding §1](operator-onboarding.md#1-register-the-idp-apps-one-time-per-deployment) for how to register the GitHub, Microsoft or OIDC client and obtain these values.
 
 ### GitHub Actions secrets
 

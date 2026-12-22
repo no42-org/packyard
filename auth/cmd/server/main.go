@@ -24,6 +24,7 @@ import (
 	"github.com/no42-org/packyard-auth/internal/auth"
 	"github.com/no42-org/packyard-auth/internal/auth/github"
 	"github.com/no42-org/packyard-auth/internal/auth/microsoft"
+	"github.com/no42-org/packyard-auth/internal/auth/oidc"
 	"github.com/no42-org/packyard-auth/internal/handler"
 	"github.com/no42-org/packyard-auth/internal/metrics"
 	"github.com/no42-org/packyard-auth/internal/middleware"
@@ -114,6 +115,9 @@ func main() {
 	if ms := buildMicrosoftProvider(logger); ms != nil {
 		providers[auth.ProviderMicrosoft] = ms
 	}
+	if op := buildOIDCProvider(logger); op != nil {
+		providers[auth.ProviderOIDC] = op
+	}
 
 	// OAuth state store auto-starts its reaper; lifetime is tied to the
 	// server context so the goroutine exits when the server shuts down.
@@ -202,6 +206,11 @@ func main() {
 		r.Get("/api/v1/auth/callback/{provider}", authH.Callback)
 	})
 
+	// Public provider list for the login page buttons. Every login page view
+	// calls it, so it stays outside the rate-limited group and does not spend
+	// the login token bucket.
+	r.Get("/api/v1/auth/providers", authH.ListProviders)
+
 	// Every other /api/v1/* admin route requires a valid session. Role
 	// enforcement (block non-GET for readonly) runs after session; CSRF
 	// guard runs first because it's a pure header check that can short-
@@ -272,56 +281,85 @@ func main() {
 	}
 }
 
-// buildGitHubProvider validates the complete GitHub env-var set and
-// constructs the provider. Returns nil (silently) when none of the GitHub
-// env vars are set. Logs + exits when the set is partial — half-configured
-// is always a mistake.
+// buildGitHubProvider returns the GitHub provider, or nil when it is not
+// configured. A partial configuration ends the process.
 func buildGitHubProvider(logger *slog.Logger) auth.OAuthProvider {
-	id := os.Getenv("PACKYARD_GITHUB_CLIENT_ID")
-	secret := os.Getenv("PACKYARD_GITHUB_CLIENT_SECRET")
-	redirect := os.Getenv("PACKYARD_GITHUB_REDIRECT_URI")
-	org := os.Getenv("PACKYARD_GITHUB_ORG")
-	any := id != "" || secret != "" || redirect != "" || org != ""
-	all := id != "" && secret != "" && redirect != "" && org != ""
-	if !any {
+	env := providerEnv(logger, auth.ProviderGitHub, "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "ORG")
+	if env == nil {
 		return nil
-	}
-	if !all {
-		logger.Error("github oauth provider is partially configured; require all of CLIENT_ID/CLIENT_SECRET/REDIRECT_URI/ORG together")
-		os.Exit(1)
 	}
 	logger.Info("oauth provider registered", slog.String("provider", auth.ProviderGitHub))
 	return github.New(github.Config{
-		ClientID:     id,
-		ClientSecret: secret,
-		RedirectURI:  redirect,
-		AllowedOrg:   org,
+		ClientID:     env["CLIENT_ID"],
+		ClientSecret: env["CLIENT_SECRET"],
+		RedirectURI:  env["REDIRECT_URI"],
+		AllowedOrg:   env["ORG"],
 	})
 }
 
 // buildMicrosoftProvider mirrors buildGitHubProvider for the Microsoft Entra
 // provider. Tenant id is the additional required field.
 func buildMicrosoftProvider(logger *slog.Logger) auth.OAuthProvider {
-	id := os.Getenv("PACKYARD_MICROSOFT_CLIENT_ID")
-	secret := os.Getenv("PACKYARD_MICROSOFT_CLIENT_SECRET")
-	redirect := os.Getenv("PACKYARD_MICROSOFT_REDIRECT_URI")
-	tenant := os.Getenv("PACKYARD_MICROSOFT_TENANT_ID")
-	any := id != "" || secret != "" || redirect != "" || tenant != ""
-	all := id != "" && secret != "" && redirect != "" && tenant != ""
-	if !any {
+	env := providerEnv(logger, auth.ProviderMicrosoft, "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "TENANT_ID")
+	if env == nil {
 		return nil
-	}
-	if !all {
-		logger.Error("microsoft oauth provider is partially configured; require all of CLIENT_ID/CLIENT_SECRET/REDIRECT_URI/TENANT_ID together")
-		os.Exit(1)
 	}
 	logger.Info("oauth provider registered", slog.String("provider", auth.ProviderMicrosoft))
 	return microsoft.New(microsoft.Config{
-		TenantID:     tenant,
-		ClientID:     id,
-		ClientSecret: secret,
-		RedirectURI:  redirect,
+		TenantID:     env["TENANT_ID"],
+		ClientID:     env["CLIENT_ID"],
+		ClientSecret: env["CLIENT_SECRET"],
+		RedirectURI:  env["REDIRECT_URI"],
 	})
+}
+
+// buildOIDCProvider mirrors buildGitHubProvider for a generic OpenID Connect
+// issuer. PACKYARD_OIDC_NAME only labels the login button, so it is optional
+// and does not count as configuring the provider. An issuer that
+// validOIDCIssuer rejects ends the process, like a partial configuration.
+func buildOIDCProvider(logger *slog.Logger) auth.OAuthProvider {
+	env := providerEnv(logger, auth.ProviderOIDC, "ISSUER", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI")
+	if env == nil {
+		return nil
+	}
+	if !validOIDCIssuer(env["ISSUER"]) {
+		logger.Error("PACKYARD_OIDC_ISSUER must be an absolute https URL; http is accepted only for a loopback host",
+			slog.String("got", env["ISSUER"]))
+		os.Exit(1)
+	}
+	logger.Info("oauth provider registered", slog.String("provider", auth.ProviderOIDC))
+	return oidc.New(oidc.Config{
+		Issuer:       env["ISSUER"],
+		ClientID:     env["CLIENT_ID"],
+		ClientSecret: env["CLIENT_SECRET"],
+		RedirectURI:  env["REDIRECT_URI"],
+		Name:         os.Getenv("PACKYARD_OIDC_NAME"),
+	})
+}
+
+// providerEnv reads the variables PACKYARD_<PROVIDER>_<key> that a login
+// provider requires and returns their values by key. It returns nil when none
+// is set, which means the provider is not configured. A partial set is always
+// a mistake, so it logs the missing variables and ends the process.
+func providerEnv(logger *slog.Logger, provider string, keys ...string) map[string]string {
+	env := make(map[string]string, len(keys))
+	var missing []string
+	for _, key := range keys {
+		name := "PACKYARD_" + strings.ToUpper(provider) + "_" + key
+		if v := os.Getenv(name); v != "" {
+			env[key] = v
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	if len(env) == 0 {
+		return nil
+	}
+	if len(missing) > 0 {
+		logger.Error(provider + " oauth provider is partially configured; missing " + strings.Join(missing, ", "))
+		os.Exit(1)
+	}
+	return env
 }
 
 // validAdminHost returns true if s is a bare scheme://host[:port] origin —

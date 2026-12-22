@@ -54,3 +54,23 @@ func TestEnvDuration(t *testing.T) {
 		})
 	}
 }
+
+func TestValidOIDCIssuer(t *testing.T) {
+	cases := map[string]bool{
+		"https://id.example.org": true,
+		"http://localhost:1411":  true,
+		"http://127.0.0.1:1411":  true,
+		"http://[::1]:1411":      true,
+		"http://id.example.org":  false,
+		"id.example.org":         false,
+		"":                       false,
+		"https://":               false,
+		// A public name that only starts like a loopback host.
+		"http://localhost.example.org": false,
+	}
+	for issuer, want := range cases {
+		if got := validOIDCIssuer(issuer); got != want {
+			t.Errorf("validOIDCIssuer(%q) = %v, want %v", issuer, got, want)
+		}
+	}
+}
