@@ -281,55 +281,35 @@ func main() {
 	}
 }
 
-// buildGitHubProvider validates the complete GitHub env-var set and
-// constructs the provider. Returns nil (silently) when none of the GitHub
-// env vars are set. Logs + exits when the set is partial — half-configured
-// is always a mistake.
+// buildGitHubProvider returns the GitHub provider, or nil when it is not
+// configured. A partial configuration ends the process.
 func buildGitHubProvider(logger *slog.Logger) auth.OAuthProvider {
-	id := os.Getenv("PACKYARD_GITHUB_CLIENT_ID")
-	secret := os.Getenv("PACKYARD_GITHUB_CLIENT_SECRET")
-	redirect := os.Getenv("PACKYARD_GITHUB_REDIRECT_URI")
-	org := os.Getenv("PACKYARD_GITHUB_ORG")
-	any := id != "" || secret != "" || redirect != "" || org != ""
-	all := id != "" && secret != "" && redirect != "" && org != ""
-	if !any {
+	env := providerEnv(logger, auth.ProviderGitHub, "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "ORG")
+	if env == nil {
 		return nil
-	}
-	if !all {
-		logger.Error("github oauth provider is partially configured; require all of CLIENT_ID/CLIENT_SECRET/REDIRECT_URI/ORG together")
-		os.Exit(1)
 	}
 	logger.Info("oauth provider registered", slog.String("provider", auth.ProviderGitHub))
 	return github.New(github.Config{
-		ClientID:     id,
-		ClientSecret: secret,
-		RedirectURI:  redirect,
-		AllowedOrg:   org,
+		ClientID:     env["CLIENT_ID"],
+		ClientSecret: env["CLIENT_SECRET"],
+		RedirectURI:  env["REDIRECT_URI"],
+		AllowedOrg:   env["ORG"],
 	})
 }
 
 // buildMicrosoftProvider mirrors buildGitHubProvider for the Microsoft Entra
 // provider. Tenant id is the additional required field.
 func buildMicrosoftProvider(logger *slog.Logger) auth.OAuthProvider {
-	id := os.Getenv("PACKYARD_MICROSOFT_CLIENT_ID")
-	secret := os.Getenv("PACKYARD_MICROSOFT_CLIENT_SECRET")
-	redirect := os.Getenv("PACKYARD_MICROSOFT_REDIRECT_URI")
-	tenant := os.Getenv("PACKYARD_MICROSOFT_TENANT_ID")
-	any := id != "" || secret != "" || redirect != "" || tenant != ""
-	all := id != "" && secret != "" && redirect != "" && tenant != ""
-	if !any {
+	env := providerEnv(logger, auth.ProviderMicrosoft, "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "TENANT_ID")
+	if env == nil {
 		return nil
-	}
-	if !all {
-		logger.Error("microsoft oauth provider is partially configured; require all of CLIENT_ID/CLIENT_SECRET/REDIRECT_URI/TENANT_ID together")
-		os.Exit(1)
 	}
 	logger.Info("oauth provider registered", slog.String("provider", auth.ProviderMicrosoft))
 	return microsoft.New(microsoft.Config{
-		TenantID:     tenant,
-		ClientID:     id,
-		ClientSecret: secret,
-		RedirectURI:  redirect,
+		TenantID:     env["TENANT_ID"],
+		ClientID:     env["CLIENT_ID"],
+		ClientSecret: env["CLIENT_SECRET"],
+		RedirectURI:  env["REDIRECT_URI"],
 	})
 }
 
@@ -337,27 +317,39 @@ func buildMicrosoftProvider(logger *slog.Logger) auth.OAuthProvider {
 // issuer. PACKYARD_OIDC_NAME only labels the login button, so it is optional
 // and does not count as configuring the provider.
 func buildOIDCProvider(logger *slog.Logger) auth.OAuthProvider {
-	issuer := os.Getenv("PACKYARD_OIDC_ISSUER")
-	id := os.Getenv("PACKYARD_OIDC_CLIENT_ID")
-	secret := os.Getenv("PACKYARD_OIDC_CLIENT_SECRET")
-	redirect := os.Getenv("PACKYARD_OIDC_REDIRECT_URI")
-	any := issuer != "" || id != "" || secret != "" || redirect != ""
-	all := issuer != "" && id != "" && secret != "" && redirect != ""
-	if !any {
+	env := providerEnv(logger, auth.ProviderOIDC, "ISSUER", "CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI")
+	if env == nil {
 		return nil
-	}
-	if !all {
-		logger.Error("oidc oauth provider is partially configured; require all of ISSUER/CLIENT_ID/CLIENT_SECRET/REDIRECT_URI together")
-		os.Exit(1)
 	}
 	logger.Info("oauth provider registered", slog.String("provider", auth.ProviderOIDC))
 	return oidc.New(oidc.Config{
-		Issuer:       issuer,
-		ClientID:     id,
-		ClientSecret: secret,
-		RedirectURI:  redirect,
+		Issuer:       env["ISSUER"],
+		ClientID:     env["CLIENT_ID"],
+		ClientSecret: env["CLIENT_SECRET"],
+		RedirectURI:  env["REDIRECT_URI"],
 		Name:         os.Getenv("PACKYARD_OIDC_NAME"),
 	})
+}
+
+// providerEnv reads the variables PACKYARD_<PROVIDER>_<key> that a login
+// provider requires and returns their values by key. It returns nil when none
+// is set, which means the provider is not configured. A partial set is always
+// a mistake, so it logs the required keys and ends the process.
+func providerEnv(logger *slog.Logger, provider string, keys ...string) map[string]string {
+	env := make(map[string]string, len(keys))
+	for _, key := range keys {
+		if v := os.Getenv("PACKYARD_" + strings.ToUpper(provider) + "_" + key); v != "" {
+			env[key] = v
+		}
+	}
+	if len(env) == 0 {
+		return nil
+	}
+	if len(env) < len(keys) {
+		logger.Error(provider + " oauth provider is partially configured; require all of " + strings.Join(keys, "/") + " together")
+		os.Exit(1)
+	}
+	return env
 }
 
 // validAdminHost returns true if s is a bare scheme://host[:port] origin —
