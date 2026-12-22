@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -976,19 +977,20 @@ func TestUpdateComponent_EmptyPatchIsNoOp(t *testing.T) {
 
 // ─── OIDC login provider ─────────────────────────────────────────────────────
 
-// TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions upgrades a database file
-// that predates the oidc provider. The operators table is rebuilt, so the test
-// guards the rows, the sessions that reference them and that foreign key.
-func TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions(t *testing.T) {
-	ctx := context.Background()
+// createPreOIDCDatabase writes a database file whose operators table predates
+// the oidc provider, fills it with seed and returns its path. Foreign keys are
+// off, so seed may leave orphan rows.
+func createPreOIDCDatabase(t *testing.T, seed string) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "packyard.db")
-
-	old, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	t.Cleanup(func() { old.Close() })
-	if _, err := old.Exec(`
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`
+		PRAGMA foreign_keys = OFF;
 		CREATE TABLE operators (
 			id                  TEXT PRIMARY KEY,
 			email               TEXT NOT NULL UNIQUE
@@ -1013,16 +1015,23 @@ func TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions(t *testing.T) {
 			ip            TEXT,
 			user_agent    TEXT
 		);
+	` + seed); err != nil {
+		t.Fatalf("create old schema: %v", err)
+	}
+	return path
+}
+
+// TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions upgrades a database file
+// that predates the oidc provider. The operators table is rebuilt, so the test
+// guards the rows, the sessions that reference them and that foreign key.
+func TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions(t *testing.T) {
+	ctx := context.Background()
+	path := createPreOIDCDatabase(t, `
 		INSERT INTO operators (id, email, allowlisted_at, github_username, first_seen_provider)
 		VALUES ('op1', 'a@example.com', '2026-01-01T00:00:00Z', 'octo', 'github');
 		INSERT INTO sessions (id, operator_id, created_at, last_seen_at, expires_at)
 		VALUES ('sess1', 'op1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
-	`); err != nil {
-		t.Fatalf("create old schema: %v", err)
-	}
-	if err := old.Close(); err != nil {
-		t.Fatalf("close old db: %v", err)
-	}
+	`)
 
 	open := func() *SQLiteStore {
 		t.Helper()
@@ -1081,6 +1090,44 @@ func TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions(t *testing.T) {
 	}
 	if n := countSessions(s); n != 0 {
 		t.Errorf("expected session cascade-delete, got %d remaining", n)
+	}
+}
+
+// A violation must block every start, not only the first one, and must leave
+// the old table in place for the operator to repair.
+func TestMigrateOperatorsOIDC_OrphanSessionBlocksEveryStart(t *testing.T) {
+	path := createPreOIDCDatabase(t, `
+		INSERT INTO operators (id, email, allowlisted_at)
+		VALUES ('op1', 'a@example.com', '2026-01-01T00:00:00Z');
+		INSERT INTO sessions (id, operator_id, created_at, last_seen_at, expires_at)
+		VALUES ('sess1', 'gone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+	`)
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		s, err := NewSQLiteStore(path)
+		if err == nil {
+			s.Close()
+			t.Fatalf("open %d: expected a foreign key error, got nil", attempt)
+		}
+		if !strings.Contains(err.Error(), "sessions") {
+			t.Errorf("open %d: error does not name the sessions table: %v", attempt, err)
+		}
+	}
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+	var migratedColumns, operators int
+	if err := db.QueryRow(
+		`SELECT (SELECT COUNT(*) FROM pragma_table_info('operators') WHERE name = 'oidc_username'),
+		        (SELECT COUNT(*) FROM operators)`,
+	).Scan(&migratedColumns, &operators); err != nil {
+		t.Fatalf("inspect operators: %v", err)
+	}
+	if migratedColumns != 0 || operators != 1 {
+		t.Errorf("operators table changed: oidc_username columns=%d rows=%d", migratedColumns, operators)
 	}
 }
 

@@ -338,7 +338,9 @@ func migrateOperatorsOIDC(db *sql.DB) error {
 }
 
 // rebuildTable runs stmts in one transaction with foreign-key enforcement
-// off, then verifies no foreign key is violated before turning it back on.
+// off and commits only if no foreign key in the database is violated. A
+// violation leaves the database exactly as it was, so every later call fails
+// too until the offending row is fixed. Enforcement is back on when it returns.
 // Use it for schema changes SQLite cannot do with ALTER TABLE.
 func rebuildTable(db *sql.DB, stmts []string) (err error) {
 	// PRAGMA foreign_keys must be toggled off around a rebuild because
@@ -382,22 +384,39 @@ func rebuildTable(db *sql.DB, stmts []string) (err error) {
 		}
 	}
 
+	// The check must precede the commit. Callers skip a migration whose schema
+	// change is already in place, so a violation found afterwards would fail one
+	// start and be accepted by the next.
+	if err := checkForeignKeys(ctx, tx); err != nil {
+		return err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit rebuild: %w", err)
 	}
+	return nil
+}
 
-	// Defense in depth: with foreign_keys = OFF an INSERT-SELECT bug that
-	// produced a row referencing a non-existent parent would commit silently
-	// and only surface on the next mutation. PRAGMA foreign_key_check returns
-	// one row per violation; any rows here mean the rebuild produced a corrupt
-	// table and the caller must not carry on with it.
-	rows, err := conn.QueryContext(ctx, `PRAGMA foreign_key_check`)
+// checkForeignKeys returns an error naming the table and rowid of the first row
+// in the database, as tx sees it, that violates a foreign key.
+func checkForeignKeys(ctx context.Context, tx *sql.Tx) error {
+	// The pragma returns one row per violation, even with enforcement off.
+	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
 	if err != nil {
 		return fmt.Errorf("foreign_key_check: %w", err)
 	}
 	defer rows.Close()
+
 	if rows.Next() {
-		return errors.New("foreign_key_check reported violations after rebuild")
+		var (
+			table, parent string
+			rowid         sql.NullInt64 // NULL for WITHOUT ROWID tables
+			fkid          int
+		)
+		if err := rows.Scan(&table, &rowid, &parent, &fkid); err != nil {
+			return fmt.Errorf("scan foreign_key_check: %w", err)
+		}
+		return fmt.Errorf("foreign key violation: table %q rowid %d references a missing %q row", table, rowid.Int64, parent)
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("foreign_key_check rows: %w", err)
