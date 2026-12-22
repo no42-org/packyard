@@ -18,7 +18,7 @@ const KNOWN_ERROR_MESSAGES: Record<string, string> = {
   OPERATOR_DISABLED: "Your operator account is disabled. Ask an admin to re-enable it.",
   ORG_MEMBERSHIP_REQUIRED: "Your account is not in the organisation or tenant this Packyard allows.",
   EMAIL_NOT_VERIFIED: "The identity provider did not confirm your email address. Verify it there and retry.",
-  INVALID_OAUTH_STATE: "OAuth state mismatch — retry the login.",
+  INVALID_OAUTH_STATE: "OAuth state mismatch. Retry the login.",
   OAUTH_EXCHANGE_FAILED: "OAuth token exchange failed. Confirm app config and retry.",
   UNKNOWN_PROVIDER: "OAuth provider not configured. Contact an admin.",
   RATE_LIMITED: "Too many login attempts. Wait a minute and retry.",
@@ -66,14 +66,16 @@ function ProviderLinks() {
     retry: false,
   });
 
-  if (providers.isError) {
+  // A failed background refetch keeps the earlier data, and those links still
+  // work, so the error only matters while there is no data.
+  if (!providers.data) {
+    if (!providers.isError) return null;
     return (
       <div className="error-banner" role="alert">
         Could not load the sign-in options. Reload the page.
       </div>
     );
   }
-  if (!providers.data) return null;
   if (providers.data.length === 0) {
     return <p>No sign-in provider is configured. Ask the person who runs this Packyard.</p>;
   }
