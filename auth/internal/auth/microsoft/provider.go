@@ -68,7 +68,8 @@ func New(cfg Config) *Provider {
 	return &Provider{cfg: cfg}
 }
 
-func (p *Provider) Name() string { return auth.ProviderMicrosoft }
+func (p *Provider) Name() string  { return auth.ProviderMicrosoft }
+func (p *Provider) Label() string { return "Microsoft" }
 
 func (p *Provider) AuthorizeURL(_ context.Context, state, codeChallenge string) (string, error) {
 	q := url.Values{}

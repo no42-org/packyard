@@ -202,6 +202,11 @@ func main() {
 		r.Get("/api/v1/auth/callback/{provider}", authH.Callback)
 	})
 
+	// Public provider list for the login page buttons. Every login page view
+	// calls it, so it stays outside the rate-limited group and does not spend
+	// the login token bucket.
+	r.Get("/api/v1/auth/providers", authH.ListProviders)
+
 	// Every other /api/v1/* admin route requires a valid session. Role
 	// enforcement (block non-GET for readonly) runs after session; CSRF
 	// guard runs first because it's a pure header check that can short-

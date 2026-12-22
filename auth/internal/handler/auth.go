@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 
 	"github.com/no42-org/packyard-auth/internal/logsafe"
 
@@ -53,6 +55,27 @@ func NewAuthHandler(sessions store.SessionStore, auditor audit.Auditor, logger *
 		Auditor:  auditor,
 		Logger:   logger,
 	}
+}
+
+// ─── Providers ──────────────────────────────────────────────────────────────
+
+// providerInfo is one entry of the ListProviders response.
+type providerInfo struct {
+	Name  string `json:"name"`
+	Label string `json:"label"`
+}
+
+// ListProviders handles GET /api/v1/auth/providers. It answers 200 with a JSON
+// array of the configured login providers, sorted by name. The array is empty
+// when none is configured. No session is required.
+func (h *AuthHandler) ListProviders(w http.ResponseWriter, _ *http.Request) {
+	list := make([]providerInfo, 0, len(h.Providers))
+	for _, name := range slices.Sorted(maps.Keys(h.Providers)) {
+		list = append(list, providerInfo{Name: name, Label: h.Providers[name].Label()})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(list)
 }
 
 // ─── Login ──────────────────────────────────────────────────────────────────

@@ -8,6 +8,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -105,12 +106,14 @@ func (r *recordingLogoutAuditor) Write(_ context.Context, e audit.Entry) {
 // fakeProvider satisfies auth.OAuthProvider for handler tests.
 type fakeProvider struct {
 	name       string
+	label      string
 	authURLFn  func(state, challenge string) string
 	authURLErr error
 	exchangeFn func(ctx context.Context, code, verifier string) (*auth.OAuthIdentity, error)
 }
 
-func (f *fakeProvider) Name() string { return f.name }
+func (f *fakeProvider) Name() string  { return f.name }
+func (f *fakeProvider) Label() string { return f.label }
 func (f *fakeProvider) AuthorizeURL(_ context.Context, state, challenge string) (string, error) {
 	if f.authURLErr != nil {
 		return "", f.authURLErr
@@ -203,6 +206,39 @@ func TestLogin_AuthorizeURLError_RedirectsWithLoginInitFailed(t *testing.T) {
 		if c.Name == "packyard_oauth_handle" && c.Value != "" {
 			t.Error("a failed login must not set a handle cookie")
 		}
+	}
+}
+
+func listProviders(providers map[string]auth.OAuthProvider) *httptest.ResponseRecorder {
+	h := NewAuthHandler(nil, &recordingLogoutAuditor{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h.Providers = providers
+	w := httptest.NewRecorder()
+	h.ListProviders(w, httptest.NewRequest(http.MethodGet, "/api/v1/auth/providers", nil))
+	return w
+}
+
+func TestListProviders_SortedByName(t *testing.T) {
+	w := listProviders(map[string]auth.OAuthProvider{
+		"microsoft": &fakeProvider{name: "microsoft", label: "Microsoft"},
+		"github":    &fakeProvider{name: "github", label: "GitHub"},
+	})
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	want := `[{"name":"github","label":"GitHub"},{"name":"microsoft","label":"Microsoft"}]`
+	if got := strings.TrimSpace(w.Body.String()); got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
+func TestListProviders_Empty(t *testing.T) {
+	w := listProviders(nil)
+	if got := strings.TrimSpace(w.Body.String()); got != "[]" {
+		t.Errorf("body = %s, want []", got)
 	}
 }
 
