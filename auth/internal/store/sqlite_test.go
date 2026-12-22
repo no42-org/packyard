@@ -1060,6 +1060,13 @@ func TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions(t *testing.T) {
 	}
 
 	s := open()
+	var enforced int
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&enforced); err != nil {
+		t.Fatalf("read foreign_keys: %v", err)
+	}
+	if enforced != 1 {
+		t.Errorf("after migration: foreign_keys = %d, want 1", enforced)
+	}
 	op := getOperator(s)
 	if op.GithubUsername != "octo" || op.FirstSeenProvider != "github" {
 		t.Errorf("after migration: got github_username=%q first_seen_provider=%q", op.GithubUsername, op.FirstSeenProvider)
@@ -1093,14 +1100,53 @@ func TestMigrateOperatorsOIDC_KeepsOperatorsAndSessions(t *testing.T) {
 	}
 }
 
-// A violation must block every start, not only the first one, and must leave
-// the old table in place for the operator to repair.
-func TestMigrateOperatorsOIDC_OrphanSessionBlocksEveryStart(t *testing.T) {
+// A session whose operator is gone must not stop the upgrade: the migration
+// deletes it and keeps everything else.
+func TestMigrateOperatorsOIDC_DropsOrphanSessions(t *testing.T) {
 	path := createPreOIDCDatabase(t, `
 		INSERT INTO operators (id, email, allowlisted_at)
 		VALUES ('op1', 'a@example.com', '2026-01-01T00:00:00Z');
 		INSERT INTO sessions (id, operator_id, created_at, last_seen_at, expires_at)
-		VALUES ('sess1', 'gone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+		VALUES ('valid', 'op1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'),
+		       ('orphan', 'gone', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+	`)
+
+	s, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.GetOperatorByEmail(context.Background(), "a@example.com"); err != nil {
+		t.Errorf("GetOperatorByEmail: %v", err)
+	}
+	var sessions string
+	if err := s.db.QueryRow(`SELECT group_concat(id) FROM sessions`).Scan(&sessions); err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if sessions != "valid" {
+		t.Errorf("sessions after migration = %q, want only the valid one", sessions)
+	}
+}
+
+// A violation the migration does not clean up must block every start, not only
+// the first one, and must leave the old table in place for the operator to
+// repair.
+func TestMigrateOperatorsOIDC_ViolationBlocksEveryStart(t *testing.T) {
+	path := createPreOIDCDatabase(t, `
+		INSERT INTO operators (id, email, allowlisted_at)
+		VALUES ('op1', 'a@example.com', '2026-01-01T00:00:00Z');
+		CREATE TABLE subscription_key (
+			id          TEXT PRIMARY KEY,
+			component   TEXT NOT NULL,
+			label       TEXT NOT NULL,
+			active      INTEGER NOT NULL DEFAULT 1,
+			created_at  DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+			expires_at  DATETIME,
+			usage_count INTEGER NOT NULL DEFAULT 0,
+			account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT
+		);
+		INSERT INTO subscription_key (id, component, label, account_id)
+		VALUES ('key1', 'core', 'orphan', 'gone');
 	`)
 
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -1109,8 +1155,8 @@ func TestMigrateOperatorsOIDC_OrphanSessionBlocksEveryStart(t *testing.T) {
 			s.Close()
 			t.Fatalf("open %d: expected a foreign key error, got nil", attempt)
 		}
-		if !strings.Contains(err.Error(), "sessions") {
-			t.Errorf("open %d: error does not name the sessions table: %v", attempt, err)
+		if !strings.Contains(err.Error(), "subscription_key") {
+			t.Errorf("open %d: error does not name the subscription_key table: %v", attempt, err)
 		}
 	}
 

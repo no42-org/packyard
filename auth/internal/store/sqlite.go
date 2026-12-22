@@ -305,7 +305,8 @@ func rebuildSubscriptionKeyNotNull(db *sql.DB) error {
 
 // migrateOperatorsOIDC lets an existing operators table record the oidc login
 // provider: it adds oidc_username and widens the first_seen_provider CHECK.
-// Operators and their sessions are kept. A no-op once oidc_username exists.
+// Operators and their sessions are kept, and sessions without an operator are
+// deleted. A no-op once oidc_username exists.
 func migrateOperatorsOIDC(db *sql.DB) error {
 	var migrated bool
 	if err := db.QueryRow(
@@ -321,6 +322,10 @@ func migrateOperatorsOIDC(db *sql.DB) error {
 	// under a temporary name and rename it into place. Renaming operators away
 	// first would rewrite the foreign key in sessions to follow it.
 	stmts := []string{
+		// A session without an operator can never authenticate, so deleting it
+		// loses nothing. Left in place, it is the likeliest row to fail the
+		// foreign key check in rebuildTable, which would stop every start.
+		`DELETE FROM sessions WHERE operator_id NOT IN (SELECT id FROM operators)`,
 		`DROP TABLE IF EXISTS operators_new`,
 		`CREATE TABLE operators_new ` + operatorsDefinition,
 		`INSERT INTO operators_new (id, email, role, status, allowlisted_at, allowlisted_by,
