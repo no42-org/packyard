@@ -92,7 +92,7 @@ func (p *Provider) AuthorizeURL(ctx context.Context, state, codeChallenge string
 func (p *Provider) Exchange(ctx context.Context, code, codeVerifier string) (*auth.OAuthIdentity, error) {
 	client, err := p.discover(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("oidc: %w", err)
+		return nil, fmt.Errorf("oidc: %w: %v", auth.ErrTokenExchange, err)
 	}
 	claims, err := p.redeemCode(ctx, client, code, codeVerifier)
 	if err != nil {
@@ -177,10 +177,10 @@ func (p *Provider) discover(ctx context.Context) (*issuerClient, error) {
 	})
 	select {
 	case <-ctx.Done():
-		return nil, fmt.Errorf("%w: discovery: %v", auth.ErrTokenExchange, ctx.Err())
+		return nil, fmt.Errorf("discovery failed: %w", ctx.Err())
 	case result := <-attempt:
 		if result.Err != nil {
-			return nil, fmt.Errorf("%w: discovery: %v", auth.ErrTokenExchange, result.Err)
+			return nil, fmt.Errorf("discovery failed: %w", result.Err)
 		}
 		return result.Val.(*issuerClient), nil
 	}

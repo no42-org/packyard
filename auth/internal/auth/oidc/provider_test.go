@@ -177,6 +177,23 @@ func assertRejected(t *testing.T, err, sentinel error, cause string) {
 	}
 }
 
+// assertDiscoveryFailed checks that a login start reports err as a discovery
+// failure with the expected cause, and not as a failed token exchange.
+func assertDiscoveryFailed(t *testing.T, err error, cause string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("err = nil, want a discovery failure")
+	}
+	if errors.Is(err, auth.ErrTokenExchange) {
+		t.Errorf("err = %q, must not be a token exchange failure", err)
+	}
+	for _, want := range []string{"discovery failed", cause} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %q, want it to mention %q", err, want)
+		}
+	}
+}
+
 func TestExchange_ValidToken(t *testing.T) {
 	iss := newTestIssuer(t)
 	iss.claims = map[string]any{
@@ -353,7 +370,7 @@ func TestAuthorizeURL_DiscoveryFailsThenRecovers(t *testing.T) {
 	p := New(iss.config())
 
 	_, err := p.AuthorizeURL(context.Background(), "s", "c")
-	assertRejected(t, err, auth.ErrTokenExchange, "503")
+	assertDiscoveryFailed(t, err, "503")
 
 	got, err := p.AuthorizeURL(context.Background(), "s", "c")
 	if err != nil {
@@ -394,8 +411,8 @@ func TestAuthorizeURL_StalledIssuerFailsAllWaitersTogether(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 10 {
 		wg.Go(func() {
-			if _, err := p.AuthorizeURL(context.Background(), "s", "c"); !errors.Is(err, auth.ErrTokenExchange) {
-				t.Errorf("err = %v, want ErrTokenExchange", err)
+			if _, err := p.AuthorizeURL(context.Background(), "s", "c"); err == nil || !strings.Contains(err.Error(), "discovery failed") {
+				t.Errorf("err = %v, want a discovery failure", err)
 			}
 		})
 	}
@@ -409,17 +426,29 @@ func TestAuthorizeURL_StalledIssuerFailsAllWaitersTogether(t *testing.T) {
 }
 
 func TestDiscovery_CancelledCallerLeavesSharedAttemptRunning(t *testing.T) {
-	calls := map[string]func(*Provider, context.Context) error{
-		"AuthorizeURL": func(p *Provider, ctx context.Context) error {
-			_, err := p.AuthorizeURL(ctx, "s", "c")
-			return err
+	tests := map[string]struct {
+		call        func(*Provider, context.Context) error
+		assertError func(t *testing.T, err error, cause string)
+	}{
+		"AuthorizeURL": {
+			call: func(p *Provider, ctx context.Context) error {
+				_, err := p.AuthorizeURL(ctx, "s", "c")
+				return err
+			},
+			assertError: assertDiscoveryFailed,
 		},
-		"Exchange": func(p *Provider, ctx context.Context) error {
-			_, err := p.Exchange(ctx, "code", "verifier")
-			return err
+		"Exchange": {
+			call: func(p *Provider, ctx context.Context) error {
+				_, err := p.Exchange(ctx, "code", "verifier")
+				return err
+			},
+			assertError: func(t *testing.T, err error, cause string) {
+				t.Helper()
+				assertRejected(t, err, auth.ErrTokenExchange, "discovery failed: "+cause)
+			},
 		},
 	}
-	for name, call := range calls {
+	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			iss := newTestIssuer(t)
 			iss.discoveryGate = make(chan struct{})
@@ -428,7 +457,7 @@ func TestDiscovery_CancelledCallerLeavesSharedAttemptRunning(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			result := make(chan error, 1)
-			go func() { result <- call(p, ctx) }()
+			go func() { result <- tc.call(p, ctx) }()
 			for deadline := time.Now().Add(5 * time.Second); iss.discoveryRequests.Load() == 0; {
 				if time.Now().After(deadline) {
 					t.Fatal("discovery never started")
@@ -439,7 +468,7 @@ func TestDiscovery_CancelledCallerLeavesSharedAttemptRunning(t *testing.T) {
 			cancel()
 			select {
 			case err := <-result:
-				assertRejected(t, err, auth.ErrTokenExchange, context.Canceled.Error())
+				tc.assertError(t, err, context.Canceled.Error())
 			case <-time.After(2 * time.Second): // well below the 10 second client timeout
 				t.Fatal("cancelled caller kept waiting for discovery")
 			}
@@ -465,7 +494,7 @@ func TestAuthorizeURL_IncompleteDiscoveryDocument(t *testing.T) {
 
 			for range 2 {
 				_, err := p.AuthorizeURL(context.Background(), "s", "c")
-				assertRejected(t, err, auth.ErrTokenExchange, field)
+				assertDiscoveryFailed(t, err, field)
 			}
 			if n := iss.discoveryRequests.Load(); n != 2 {
 				t.Errorf("discovery requests = %d, want 2: the failure must not be cached", n)

@@ -340,19 +340,23 @@ func buildOIDCProvider(logger *slog.Logger) auth.OAuthProvider {
 // providerEnv reads the variables PACKYARD_<PROVIDER>_<key> that a login
 // provider requires and returns their values by key. It returns nil when none
 // is set, which means the provider is not configured. A partial set is always
-// a mistake, so it logs the required keys and ends the process.
+// a mistake, so it logs the missing variables and ends the process.
 func providerEnv(logger *slog.Logger, provider string, keys ...string) map[string]string {
 	env := make(map[string]string, len(keys))
+	var missing []string
 	for _, key := range keys {
-		if v := os.Getenv("PACKYARD_" + strings.ToUpper(provider) + "_" + key); v != "" {
+		name := "PACKYARD_" + strings.ToUpper(provider) + "_" + key
+		if v := os.Getenv(name); v != "" {
 			env[key] = v
+		} else {
+			missing = append(missing, name)
 		}
 	}
 	if len(env) == 0 {
 		return nil
 	}
-	if len(env) < len(keys) {
-		logger.Error(provider + " oauth provider is partially configured; require all of " + strings.Join(keys, "/") + " together")
+	if len(missing) > 0 {
+		logger.Error(provider + " oauth provider is partially configured; missing " + strings.Join(missing, ", "))
 		os.Exit(1)
 	}
 	return env
