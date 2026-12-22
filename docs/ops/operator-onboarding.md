@@ -118,6 +118,8 @@ Pocket ID 2.x names several of them differently.
    Under Compose, `localhost` is the auth container itself.
    The loopback exception therefore only works when the auth binary runs directly on the host or shares a network namespace with the issuer.
    Any other non-HTTPS issuer stops the auth service at startup.
+   The auth image trusts public certificate authorities only.
+   If the issuer's certificate comes from a private CA, discovery fails with an `x509` error and nobody can sign in through OIDC.
 
 3. Restrict the client to your operators.
    - Open the client's **Access** tab.
@@ -147,10 +149,12 @@ Pocket ID 2.x names several of them differently.
    - Then turn on **Treat new addresses as verified** (`EMAILS_VERIFIED`) under **Administration → Configuration → Email**.
    - Keep **Who can sign up** (`ALLOW_USER_SIGNUPS`) on **Only admins**, which is the default.
 
-   The order matters.
-   A user who changes their address after the second switch and before self-service editing is off gets a verified flag that stays.
-   Pocket ID then reports new addresses as verified without checking them.
-   Only a Pocket ID admin may be able to set an address.
+   Keep this order.
+   If you trust new addresses while self-service editing is still on, a user can change their address and get a verified flag for it.
+   That flag stays after you turn self-service editing off.
+
+   In this setup Pocket ID marks every new address as verified without checking it.
+   Only a Pocket ID admin can set an address, so the admin vouches for each one.
 
    :::warning
    With **Treat new addresses as verified** on and **Self-service account editing** left on, any user in the operator group can take over an operator.
@@ -170,6 +174,7 @@ Pocket ID 2.x names several of them differently.
    - Without SMTP, that checkbox is hidden, because **Email verification** is **Off**.
      Changing the address in the admin UI does not set the flag either.
      Set the flag through the Pocket ID API.
+     The API does not change users that Pocket ID syncs from LDAP.
 
    To set the flag through the API:
 

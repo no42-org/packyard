@@ -11,6 +11,7 @@
 | Admin login redirects back to /login with error | OAuth / allowlist / org / role failure | [Operator login fails](#operator-login-fails) |
 | Admin API returns `401 UNAUTHORIZED` to the browser | Session expired or missing | [Admin API rejects the SPA](#admin-api-rejects-the-spa) |
 | `https://admin.pkg.example.org/` does not resolve | DNS / TLS / Traefik routing | [Admin host unreachable](#admin-host-unreachable) |
+| Auth service stops after an upgrade with `foreign key violation` | A row in the database points at a row that no longer exists | [Upgrade stops with a foreign key violation](#upgrade-stops-with-a-foreign-key-violation) |
 | Container shows `unhealthy` or `exited` | Crash loop, disk full, or DB permissions | [Container unhealthy or crashing](#container-unhealthy-or-crashing) |
 | Promotion workflow fails at GPG step | `lts.asc` is still a placeholder, or secrets not set | [Promotion pipeline failures](#promotion-pipeline-failures) |
 
@@ -236,9 +237,9 @@ round-trip. The `CODE` query parameter names the failure mode:
 | `OPERATOR_NOT_ALLOWED`     | The OAuth identity's verified email is not in the `operators` allowlist                          | Allowlist the email (see [operator onboarding](operator-onboarding.md)) |
 | `OPERATOR_DISABLED`        | Email is allowlisted but the row has `status='disabled'`                                         | PATCH `{"status":"active"}` via the SPA or API                   |
 | `ORG_MEMBERSHIP_REQUIRED`  | Your account is not in the organisation or tenant this Packyard allows                           | Add the user to the organisation or tenant, or use another provider |
-| `EMAIL_NOT_VERIFIED`       | IdP returned an unverified email                                                                 | Operator verifies their email at the IdP, then retries           |
+| `EMAIL_NOT_VERIFIED`       | IdP returned an unverified email                                                                 | Operator verifies their email at the IdP, then retries. In a Pocket ID setup without SMTP, only a Pocket ID admin can set the flag (see [Generic OIDC](operator-onboarding.md#13-generic-oidc-pocket-id)) |
 | `INVALID_OAUTH_STATE`      | OAuth state cookie missing / mismatched (browser stripped cookies, or callback hit twice)        | Retry the login                                                  |
-| `LOGIN_INIT_FAILED`        | The server could not start the OAuth flow. For OIDC, the usual cause is that reading the issuer's discovery document failed | Check that the auth container reaches `PACKYARD_OIDC_ISSUER` and that it equals the document's `issuer`, then retry; the log line `build authorize URL failed` names the cause |
+| `LOGIN_INIT_FAILED`        | The server could not start the OAuth flow. For OIDC, the usual cause is that reading the issuer's discovery document failed | Check that the auth container reaches `PACKYARD_OIDC_ISSUER` and that it equals the document's `issuer`, then retry; the log line `build authorize URL failed` names the cause. An `x509` error there can mean a private CA: the auth image trusts public certificate authorities only |
 | `OAUTH_EXCHANGE_FAILED`    | IdP rejected our token request (bad client secret, missing scope, SAML SSO challenge unfulfilled) | Verify env-var values; for GitHub, ensure `read:org` is approved |
 | `UNKNOWN_PROVIDER`         | `/login/{provider}` path named a provider not configured at startup                              | Verify the provider's env vars are set as a complete set         |
 | `RATE_LIMITED`             | Source IP exceeded the OAuth bucket (10 req capacity, 1/6s refill)                               | Wait a minute; investigate the source if persistent              |
@@ -297,12 +298,71 @@ docker compose logs auth | tail -20
 | `unable to open database file` | `auth-db` volume missing or wrong permissions | `docker compose down && docker compose up -d` |
 | `no space left on device` | Disk full | Free space, then `docker compose restart auth` |
 | `exit code 137` | OOM killed | Increase VM RAM |
+| `foreign key violation` | A row points at a missing row, found while rebuilding the `operators` table | [Upgrade stops with a foreign key violation](#upgrade-stops-with-a-foreign-key-violation) |
 
 **Restart a single service without affecting others:**
 
 ```bash
 docker compose restart <service>
 ```
+
+### Upgrade stops with a foreign key violation
+
+The release that adds OIDC login rebuilds the `operators` table once, at its first start.
+Operators and their sessions are kept.
+Sessions whose operator no longer exists are deleted.
+
+Back up the database before you upgrade:
+
+```bash
+docker compose exec backup /scripts/backup-keystore.sh
+```
+
+[Restore Keystore](restore-keystore.md) describes how to go back to that backup.
+
+If the auth service exits at startup, look for `failed to open store` in its log.
+A foreign key violation reads like this:
+
+```
+rebuild operators: foreign key violation: table "subscription_key" rowid 1 references a missing "accounts" row
+```
+
+The rebuild checks every table before it commits.
+Here row 1 of `subscription_key` names an account that does not exist.
+The rebuild was rolled back, so your data is unchanged.
+Every start fails the same way until you fix the row, and all package requests get `503` meanwhile.
+
+1. Stop the restart loop.
+
+   ```bash
+   docker compose stop auth
+   ```
+
+2. Look at the row, with the table and rowid from the message.
+   The auth image has no `sqlite3`, so this uses the `backup` image.
+
+   ```bash
+   docker compose run --rm --no-deps -v auth-db:/db --entrypoint sqlite3 backup \
+     /db/auth.db "SELECT rowid, * FROM subscription_key WHERE rowid = 1"
+   ```
+
+3. List all violations, because the message names only the first one.
+   Each line shows the table, the rowid, the missing row's table and the index of the foreign key.
+   Lines for `sessions` with a missing `operators` row need no action, because the upgrade deletes those rows.
+
+   ```bash
+   docker compose run --rm --no-deps -v auth-db:/db --entrypoint sqlite3 backup \
+     /db/auth.db "PRAGMA foreign_key_check"
+   ```
+
+4. Point each row at an existing parent row, or delete it if nobody needs it.
+   Run the `UPDATE` or `DELETE` with the same command.
+
+5. Start the auth service again.
+
+   ```bash
+   docker compose start auth
+   ```
 
 ---
 

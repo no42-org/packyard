@@ -377,14 +377,14 @@ rejection).
 | `ROLE_DENIED`              | 403  | Role does not permit the requested operation               |
 | `OPERATOR_NOT_ALLOWED`     | 403  | Email is not in the operators allowlist                    |
 | `OPERATOR_DISABLED`        | 403  | Operator exists but `status = 'disabled'`                  |
-| `ORG_MEMBERSHIP_REQUIRED`  | 403  | OAuth user is not a member of the configured GitHub org    |
+| `ORG_MEMBERSHIP_REQUIRED`  | 403  | OAuth user is not in the configured GitHub organisation or Microsoft tenant |
 | `EMAIL_NOT_VERIFIED`       | 403  | OAuth provider returned an unverified email                |
 | `INVALID_OAUTH_STATE`      | 400  | OAuth `state` missing, mismatched, or replayed             |
 | `RATE_LIMITED`             | 429  | Token-bucket capacity exceeded on `/api/v1/auth/*`         |
 | `CSRF_DENIED`              | 403  | Origin / Referer does not match the configured admin host  |
 | `UNKNOWN_PROVIDER`         | 404  | OAuth path named an unconfigured provider                  |
 | `OAUTH_EXCHANGE_FAILED`    | 401  | OAuth code-for-token exchange failed                       |
-| `LOGIN_INIT_FAILED`        | 500  | Internal entropy or store failure starting an OAuth flow   |
+| `LOGIN_INIT_FAILED`        | 500  | The OAuth flow could not start. The usual cause is an unreachable or misconfigured OIDC issuer. An internal entropy failure also reports this code |
 | `OPERATOR_LOOKUP_FAILED`   | 500  | Backend store error resolving an operator                  |
 | `SESSION_CREATE_FAILED`    | 500  | Backend store error creating a session                     |
 | `SESSION_LOOKUP_FAILED`    | 500  | Transient backend error during session middleware lookup   |

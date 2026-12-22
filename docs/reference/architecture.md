@@ -41,7 +41,7 @@ authentication and authorisation surface.
 | Population   | Identity                                   | Auth                                                       | Surface                          |
 |--------------|--------------------------------------------|------------------------------------------------------------|----------------------------------|
 | Subscribers  | Subscription key (random secret)           | HTTP Basic on every request; checked via Traefik forwardAuth | `/rpm/`, `/deb/`, `/oci/` paths on `pkg.example.org` |
-| Operators    | Email + GitHub or Microsoft Entra identity | OAuth Authorization Code + PKCE; session cookie thereafter | `/admin/*`, `/api/v1/*` on `admin.pkg.example.org` |
+| Operators    | Email + GitHub, Microsoft Entra or OIDC identity | OAuth Authorization Code + PKCE; session cookie thereafter | `/admin/*`, `/api/v1/*` on `admin.pkg.example.org` |
 | Promotion CI | SSH key + GitHub Actions secrets           | SSH into the VM; runs `docker exec` to invoke admin tools  | Outside the trust boundary of this diagram |
 
 ### Subscriber trust
@@ -73,19 +73,28 @@ Setting the TTL to `0` disables the cache and restores the live-lookup behaviour
 
 ### Operator trust
 
-Operators are humans who administer the deployment. Their identity is
-their **email address**; the IdP (GitHub or Microsoft Entra) is the source
-of truth for whether that email is verified and currently associated with
-them. The auth service holds an allowlist (`operators` table) that maps
-emails to roles. The two locks must both clear:
+Operators are humans who administer the deployment.
+Their identity is their **email address**.
+The IdP (GitHub, Microsoft Entra or one OIDC issuer) vouches for that address.
+The auth service holds an allowlist (`operators` table) that maps emails to roles.
+A login must pass three checks:
 
-1. The IdP says "yes, this is verified email X".
-2. Email X exists in `operators` with `status='active'`.
+1. The IdP vouches for email X.
+2. The user belongs to the group of people who may use this Packyard.
+3. Email X exists in `operators` with `status='active'`.
 
-GitHub additionally requires that the user is an active member of the
-configured org — a third lock (`ORG_MEMBERSHIP_REQUIRED`). Microsoft Entra
-restricts to a single tenant — token's `tid` claim must match
-`PACKYARD_MICROSOFT_TENANT_ID`.
+Who makes the second check depends on the provider:
+
+- **GitHub**: Packyard checks that the user is an active member of `PACKYARD_GITHUB_ORG`.
+- **Microsoft Entra**: Packyard checks that the token's `tid` claim matches `PACKYARD_MICROSOFT_TENANT_ID`.
+- **OIDC**: Packyard delegates this check to the issuer, which restricts who may use the client.
+  Packyard itself verifies the ID token's signature, issuer, audience and expiry, and requires `email_verified` to be `true`.
+
+GitHub and Microsoft logins that fail the second check end with `ORG_MEMBERSHIP_REQUIRED`.
+In every case the operator allowlist decides who gets in.
+
+Packyard matches operators by verified email, whichever provider they use.
+Whoever administers the OIDC issuer can therefore sign in as any allowlisted operator.
 
 Sessions are server-side: 32-byte random IDs in an HttpOnly + SameSite=Strict
 cookie, with 8-hour idle / 24-hour absolute expiry. An admin disabling
